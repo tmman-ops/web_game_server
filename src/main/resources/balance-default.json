@@ -1,0 +1,62 @@
+{
+  "landCost": 1000,
+  "maxLands": 15,
+  "maxLeaders": 20,
+  "recruitCost": 800,
+  "recruitCooldownSeconds": 1800,
+  "baseCapacity": 2000,
+  "warehouseCapacityPerLevel": 2000,
+  "dailyMoneyByLevel": [500],
+  "buildings": {
+    "LUMBERYARD":        { "baseProductionPerHour": 60, "cost": { "money": 150, "wood": 60,  "iron": 30,  "food": 30 } },
+    "IRON_MINE":         { "baseProductionPerHour": 45, "cost": { "money": 180, "wood": 80,  "iron": 20,  "food": 30 } },
+    "FARM":              { "baseProductionPerHour": 60, "cost": { "money": 120, "wood": 60,  "iron": 20,  "food": 0 } },
+    "MARKET":            { "baseProductionPerHour": 40, "cost": { "money": 300, "wood": 100, "iron": 60,  "food": 40 } },
+    "WAREHOUSE":         { "baseProductionPerHour": 0,  "cost": { "money": 200, "wood": 120, "iron": 60,  "food": 0 } },
+    "INFANTRY_BARRACKS": { "baseProductionPerHour": 0,  "cost": { "money": 400, "wood": 200, "iron": 100, "food": 100 } },
+    "CAVALRY_BARRACKS":  { "baseProductionPerHour": 0,  "cost": { "money": 600, "wood": 250, "iron": 200, "food": 150 } },
+    "ARCHERY_RANGE":     { "baseProductionPerHour": 0,  "cost": { "money": 500, "wood": 300, "iron": 120, "food": 100 } }
+  },
+  "units": {
+    "INFANTRY": { "tiers": [
+      { "money": 0, "wood": 3,  "iron": 2,  "food": 5 },
+      { "money": 0, "wood": 6,  "iron": 5,  "food": 9 },
+      { "money": 0, "wood": 10, "iron": 10, "food": 15 },
+      { "money": 0, "wood": 16, "iron": 18, "food": 24 }
+    ] },
+    "CAVALRY": { "tiers": [
+      { "money": 0, "wood": 4,  "iron": 4,  "food": 8 },
+      { "money": 0, "wood": 8,  "iron": 9,  "food": 14 },
+      { "money": 0, "wood": 13, "iron": 16, "food": 22 },
+      { "money": 0, "wood": 20, "iron": 26, "food": 34 }
+    ] },
+    "ARCHER": { "tiers": [
+      { "money": 0, "wood": 6,  "iron": 1,  "food": 4 },
+      { "money": 0, "wood": 11, "iron": 3,  "food": 8 },
+      { "money": 0, "wood": 18, "iron": 7,  "food": 13 },
+      { "money": 0, "wood": 28, "iron": 12, "food": 20 }
+    ] }
+  },
+  "starter": {
+    "money": 3000,
+    "wood": 600,
+    "iron": 600,
+    "food": 600,
+    "buildings": [
+      { "slot": 0,  "type": "WAREHOUSE",  "level": 1 },
+      { "slot": 5,  "type": "LUMBERYARD", "level": 1 },
+      { "slot": 6,  "type": "IRON_MINE",  "level": 1 },
+      { "slot": 9,  "type": "FARM",       "level": 1 },
+      { "slot": 10, "type": "MARKET",     "level": 1 }
+    ]
+  },
+  "rarityWeights": { "S": 2, "A": 8, "B": 15, "C": 25, "D": 25, "E": 25 },
+  "leaderProfiles": {
+    "S": { "statMin": 70, "statMax": 85, "growthMin": 3.0, "growthMax": 4.0 },
+    "A": { "statMin": 62, "statMax": 76, "growthMin": 2.5, "growthMax": 3.3 },
+    "B": { "statMin": 55, "statMax": 68, "growthMin": 2.0, "growthMax": 2.8 },
+    "C": { "statMin": 48, "statMax": 60, "growthMin": 1.6, "growthMax": 2.3 },
+    "D": { "statMin": 42, "statMax": 54, "growthMin": 1.2, "growthMax": 1.9 },
+    "E": { "statMin": 36, "statMax": 48, "growthMin": 0.8, "growthMax": 1.5 }
+  }
+}

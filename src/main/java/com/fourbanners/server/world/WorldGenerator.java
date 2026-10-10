@@ -1,0 +1,284 @@
+package com.fourbanners.server.world;
+
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.Deque;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Random;
+import java.util.Set;
+
+/**
+ * Generates the reference world: 200 cities on a 1600x1000 canvas, four countries in the corners
+ * with four multiplier-1 starting cities each, and 100/80/20 cities at multiplier 1/1.5/3.
+ *
+ * <p>Fairness: one quadrant is generated randomly and mirrored into the other three, so every
+ * country sees an identical arrangement of productive cities. The five 300% cities of each
+ * quadrant sit near the map centre, far from the starting corner. Routes are a Euclidean minimum
+ * spanning tree (guaranteeing connectivity) plus short non-crossing extra links.
+ */
+public final class WorldGenerator {
+
+    public static final int WIDTH = 1600;
+    public static final int HEIGHT = 1000;
+
+    public record Country(String id, String name, String nameZh, String color) {
+    }
+
+    public record City(String id, String name, String nameZh, int x, int y, String countryId,
+                       double multiplier, boolean initial, int neutralSoldiers) {
+    }
+
+    public record Route(String from, String to) {
+    }
+
+    public record World(List<Country> countries, List<City> cities, List<Route> routes) {
+    }
+
+    /** Corner order: top-left, top-right, bottom-left, bottom-right. */
+    public static final List<Country> COUNTRIES = List.of(
+            new Country("azure", "Azure Dragon", "青龍國", "#2f7fd8"),
+            new Country("vermilion", "Vermilion Bird", "朱雀國", "#d8432f"),
+            new Country("white", "White Tiger", "白虎國", "#c9c9c9"),
+            new Country("black", "Black Tortoise", "玄武國", "#3b3b46"));
+
+    private static final String[][] PREFIXES = {
+            {"Ash", "灰"}, {"Oak", "橡"}, {"Stone", "石"}, {"River", "河"}, {"Iron", "鐵"},
+            {"Gold", "金"}, {"Silver", "銀"}, {"Red", "赤"}, {"White", "白"}, {"Black", "黑"},
+            {"Green", "青"}, {"North", "北"}, {"South", "南"}, {"East", "東"}, {"West", "西"},
+            {"High", "高"}, {"Long", "長"}, {"Wolf", "狼"}, {"Eagle", "鷹"}, {"Pine", "松"},
+            {"Willow", "柳"}, {"Maple", "楓"}, {"Frost", "霜"}, {"Sun", "日"}, {"Moon", "月"}};
+    private static final String[][] SUFFIXES = {
+            {"ford", "渡"}, {"haven", "港"}, {"burg", "堡"}, {"field", "原"}, {"gate", "關"},
+            {"hold", "寨"}, {"vale", "谷"}, {"ridge", "嶺"}, {"port", "津"}, {"wood", "林"},
+            {"crest", "峰"}, {"bridge", "橋"}};
+
+    private static final int PER_QUADRANT = 50;
+    private static final int MIN_DIST = 52;
+    private static final double EXTRA_ROUTE_MAX = 118;
+    private static final int MAX_DEGREE = 5;
+
+    private WorldGenerator() {
+    }
+
+    public static World generate(long seed) {
+        Random rnd = new Random(seed);
+        for (int attempt = 0; attempt < 50; attempt++) {
+            World w = tryGenerate(rnd);
+            if (w != null) {
+                return w;
+            }
+        }
+        throw new IllegalStateException("World generation failed for seed " + seed);
+    }
+
+    private record P(int x, int y, double mult, boolean initial) {
+    }
+
+    private static World tryGenerate(Random rnd) {
+        List<int[]> pts = new ArrayList<>();
+        // Starting cluster near the corner, high-value cluster near the map centre.
+        if (!sample(rnd, pts, 4, 50, 230, 50, 200)) return null;
+        if (!sample(rnd, pts, 5, 560, 770, 320, 475)) return null;
+        if (!sample(rnd, pts, PER_QUADRANT - 9, 40, 775, 40, 475)) return null;
+
+        List<P> quad = new ArrayList<>();
+        for (int i = 0; i < 4; i++) quad.add(new P(pts.get(i)[0], pts.get(i)[1], 1.0, true));
+        for (int i = 4; i < 9; i++) quad.add(new P(pts.get(i)[0], pts.get(i)[1], 3.0, false));
+        List<int[]> others = new ArrayList<>(pts.subList(9, pts.size()));
+        others.sort(Comparator.comparingDouble(p -> Math.hypot(p[0], p[1])));
+        // The 8 cities closest to the corner stay basic; 20 of the remaining 33 become 150%.
+        List<Integer> outer = new ArrayList<>();
+        for (int i = 8; i < others.size(); i++) outer.add(i);
+        Collections.shuffle(outer, rnd);
+        Set<Integer> boosted = new HashSet<>(outer.subList(0, 20));
+        for (int i = 0; i < others.size(); i++) {
+            quad.add(new P(others.get(i)[0], others.get(i)[1], boosted.contains(i) ? 1.5 : 1.0, false));
+        }
+
+        List<String[]> names = new ArrayList<>();
+        for (String[] p : PREFIXES) {
+            for (String[] s : SUFFIXES) {
+                names.add(new String[] {p[0] + s[0], p[1] + s[1]});
+            }
+        }
+        Collections.shuffle(names, rnd);
+
+        List<City> cities = new ArrayList<>();
+        int n = 0;
+        for (int q = 0; q < 4; q++) {
+            boolean flipX = q == 1 || q == 3;
+            boolean flipY = q == 2 || q == 3;
+            for (P p : quad) {
+                int x = flipX ? WIDTH - p.x() : p.x();
+                int y = flipY ? HEIGHT - p.y() : p.y();
+                String[] name = names.get(n);
+                int soldiers = p.initial() ? 0 : neutralSoldiers(rnd, p.mult());
+                cities.add(new City(String.format("city-%03d", n + 1), name[0], name[1], x, y,
+                        p.initial() ? COUNTRIES.get(q).id() : null, p.mult(), p.initial(), soldiers));
+                n++;
+            }
+        }
+
+        List<Route> routes = routes(cities);
+        if (!connected(cities, routes)) {
+            return null;
+        }
+        return new World(COUNTRIES, cities, routes);
+    }
+
+    private static int neutralSoldiers(Random rnd, double mult) {
+        int base = mult >= 3 ? 2000 : mult >= 1.5 ? 700 : 300;
+        int spread = mult >= 3 ? 1000 : mult >= 1.5 ? 400 : 300;
+        return (base + rnd.nextInt(spread + 1)) / 10 * 10;
+    }
+
+    private static boolean sample(Random rnd, List<int[]> pts, int count, int x0, int x1, int y0, int y1) {
+        int placed = 0;
+        for (int tries = 0; placed < count && tries < 200_000; tries++) {
+            int x = x0 + rnd.nextInt(x1 - x0 + 1);
+            int y = y0 + rnd.nextInt(y1 - y0 + 1);
+            boolean ok = true;
+            for (int[] p : pts) {
+                if (Math.hypot(p[0] - x, p[1] - y) < MIN_DIST) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (ok) {
+                pts.add(new int[] {x, y});
+                placed++;
+            }
+        }
+        return placed == count;
+    }
+
+    private static List<Route> routes(List<City> cities) {
+        int n = cities.size();
+        List<int[]> edges = new ArrayList<>();
+        int[] degree = new int[n];
+        // Prim's MST: connected and planar.
+        boolean[] in = new boolean[n];
+        double[] best = new double[n];
+        int[] parent = new int[n];
+        java.util.Arrays.fill(best, Double.MAX_VALUE);
+        best[0] = 0;
+        parent[0] = -1;
+        for (int k = 0; k < n; k++) {
+            int u = -1;
+            for (int i = 0; i < n; i++) {
+                if (!in[i] && (u < 0 || best[i] < best[u])) u = i;
+            }
+            in[u] = true;
+            if (parent[u] >= 0) {
+                edges.add(new int[] {parent[u], u});
+                degree[u]++;
+                degree[parent[u]]++;
+            }
+            for (int v = 0; v < n; v++) {
+                double d = dist(cities.get(u), cities.get(v));
+                if (!in[v] && d < best[v]) {
+                    best[v] = d;
+                    parent[v] = u;
+                }
+            }
+        }
+        Set<Long> present = new HashSet<>();
+        for (int[] e : edges) present.add(key(e[0], e[1]));
+
+        List<int[]> candidates = new ArrayList<>();
+        for (int i = 0; i < n; i++) {
+            for (int j = i + 1; j < n; j++) {
+                if (dist(cities.get(i), cities.get(j)) <= EXTRA_ROUTE_MAX) candidates.add(new int[] {i, j});
+            }
+        }
+        candidates.sort(Comparator.comparingDouble(e -> dist(cities.get(e[0]), cities.get(e[1]))));
+        for (int[] c : candidates) {
+            if (present.contains(key(c[0], c[1])) || degree[c[0]] >= MAX_DEGREE || degree[c[1]] >= MAX_DEGREE) continue;
+            if (crossesAny(cities, c, edges) || passesNearCity(cities, c)) continue;
+            edges.add(c);
+            present.add(key(c[0], c[1]));
+            degree[c[0]]++;
+            degree[c[1]]++;
+        }
+
+        List<Route> routes = new ArrayList<>();
+        for (int[] e : edges) {
+            String a = cities.get(e[0]).id();
+            String b = cities.get(e[1]).id();
+            routes.add(a.compareTo(b) < 0 ? new Route(a, b) : new Route(b, a));
+        }
+        routes.sort(Comparator.comparing(Route::from).thenComparing(Route::to));
+        return routes;
+    }
+
+    private static long key(int a, int b) {
+        return a < b ? ((long) a << 32) | b : ((long) b << 32) | a;
+    }
+
+    private static double dist(City a, City b) {
+        return Math.hypot(a.x() - b.x(), a.y() - b.y());
+    }
+
+    private static boolean crossesAny(List<City> cities, int[] c, List<int[]> edges) {
+        City a = cities.get(c[0]);
+        City b = cities.get(c[1]);
+        for (int[] e : edges) {
+            if (e[0] == c[0] || e[0] == c[1] || e[1] == c[0] || e[1] == c[1]) continue;
+            if (segmentsCross(a, b, cities.get(e[0]), cities.get(e[1]))) return true;
+        }
+        return false;
+    }
+
+    private static boolean passesNearCity(List<City> cities, int[] c) {
+        City a = cities.get(c[0]);
+        City b = cities.get(c[1]);
+        for (int i = 0; i < cities.size(); i++) {
+            if (i == c[0] || i == c[1]) continue;
+            if (pointSegmentDistance(cities.get(i), a, b) < 20) return true;
+        }
+        return false;
+    }
+
+    private static double pointSegmentDistance(City p, City a, City b) {
+        double dx = b.x() - a.x();
+        double dy = b.y() - a.y();
+        double t = ((p.x() - a.x()) * dx + (p.y() - a.y()) * dy) / (dx * dx + dy * dy);
+        t = Math.max(0, Math.min(1, t));
+        return Math.hypot(a.x() + t * dx - p.x(), a.y() + t * dy - p.y());
+    }
+
+    private static boolean segmentsCross(City p1, City p2, City p3, City p4) {
+        long d1 = orient(p3, p4, p1);
+        long d2 = orient(p3, p4, p2);
+        long d3 = orient(p1, p2, p3);
+        long d4 = orient(p1, p2, p4);
+        return ((d1 > 0 && d2 < 0) || (d1 < 0 && d2 > 0)) && ((d3 > 0 && d4 < 0) || (d3 < 0 && d4 > 0));
+    }
+
+    private static long orient(City a, City b, City c) {
+        return (long) (b.x() - a.x()) * (c.y() - a.y()) - (long) (b.y() - a.y()) * (c.x() - a.x());
+    }
+
+    public static boolean connected(List<City> cities, List<Route> routes) {
+        if (cities.isEmpty()) return true;
+        java.util.Map<String, List<String>> adj = new java.util.HashMap<>();
+        for (City c : cities) adj.put(c.id(), new ArrayList<>());
+        for (Route r : routes) {
+            adj.get(r.from()).add(r.to());
+            adj.get(r.to()).add(r.from());
+        }
+        Set<String> seen = new HashSet<>();
+        Deque<String> queue = new ArrayDeque<>();
+        queue.add(cities.get(0).id());
+        seen.add(cities.get(0).id());
+        while (!queue.isEmpty()) {
+            for (String next : adj.get(queue.poll())) {
+                if (seen.add(next)) queue.add(next);
+            }
+        }
+        return seen.size() == cities.size();
+    }
+}

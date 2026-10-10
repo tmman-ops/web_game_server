@@ -1,0 +1,169 @@
+package com.fourbanners.server.world;
+
+import java.security.SecureRandom;
+import java.sql.Timestamp;
+import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.temporal.ChronoUnit;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.support.TransactionTemplate;
+
+import com.fourbanners.server.config.GameProperties;
+
+/**
+ * Seeds the world into PostgreSQL exactly once (guarded by a transaction-scoped advisory lock)
+ * and serves the static map from memory. City ownership is static in the economy alpha.
+ */
+@Service
+public class WorldService {
+
+    private static final Logger log = LoggerFactory.getLogger(WorldService.class);
+    private static final long SEED_LOCK = 0x46424E52L; // "FBNR"
+
+    public record SeasonDto(String id, String name, String startsAt, String endsAt, String status) {
+    }
+
+    public record CountryDto(String id, String name, String nameZh, String color, int cityCount, int playerCount) {
+    }
+
+    public record CityDto(String id, String name, String nameZh, int x, int y, String countryId, double multiplier,
+                          boolean initial, int neutralSoldiers) {
+    }
+
+    public record RouteDto(String from, String to) {
+    }
+
+    public record PopulationDto(long human, long ai) {
+    }
+
+    public record WorldDto(SeasonDto season, List<CountryDto> countries, List<CityDto> cities, List<RouteDto> routes,
+                           PopulationDto population) {
+    }
+
+    private record CountryRow(String id, String name, String nameZh, String color) {
+    }
+
+    private final JdbcTemplate jdbc;
+    private final TransactionTemplate tx;
+    private final Clock clock;
+    private final GameProperties props;
+
+    private SeasonDto season;
+    private List<CountryRow> countries;
+    private List<CityDto> cities;
+    private List<RouteDto> routes;
+    private Map<String, CityDto> cityById;
+    private Map<String, Double> multipliers;
+
+    public WorldService(JdbcTemplate jdbc, TransactionTemplate tx, Clock clock, GameProperties props) {
+        this.jdbc = jdbc;
+        this.tx = tx;
+        this.clock = clock;
+        this.props = props;
+        seedIfEmpty();
+        load();
+    }
+
+    private void seedIfEmpty() {
+        tx.executeWithoutResult(status -> {
+            jdbc.queryForObject("SELECT pg_advisory_xact_lock(?)::text", String.class, SEED_LOCK);
+            Integer existing = jdbc.queryForObject("SELECT count(*) FROM world_meta", Integer.class);
+            if (existing != null && existing > 0) {
+                return;
+            }
+            long seed = props.worldSeed() == null || props.worldSeed().isBlank()
+                    ? new SecureRandom().nextLong()
+                    : Long.parseLong(props.worldSeed().trim());
+            WorldGenerator.World world = WorldGenerator.generate(seed);
+            Instant now = clock.instant().truncatedTo(ChronoUnit.SECONDS);
+            jdbc.update("INSERT INTO world_meta (id, seed, season_id, season_name, starts_at, ends_at, status) "
+                            + "VALUES (1, ?, ?, ?, ?, ?, ?)",
+                    seed, "season-1", "Season 1 — Economy Alpha", Timestamp.from(now),
+                    Timestamp.from(now.plus(Duration.ofDays(30))), "ECONOMY_ALPHA");
+            int order = 0;
+            for (WorldGenerator.Country c : world.countries()) {
+                jdbc.update("INSERT INTO country (id, name, name_zh, color, sort_order) VALUES (?, ?, ?, ?, ?)",
+                        c.id(), c.name(), c.nameZh(), c.color(), order++);
+            }
+            List<Object[]> cityArgs = new ArrayList<>();
+            order = 0;
+            for (WorldGenerator.City c : world.cities()) {
+                cityArgs.add(new Object[] {c.id(), c.name(), c.nameZh(), c.x(), c.y(), c.countryId(), c.multiplier(),
+                        c.initial(), c.neutralSoldiers(), order++});
+            }
+            jdbc.batchUpdate("INSERT INTO city (id, name, name_zh, x, y, country_id, multiplier, initial, "
+                    + "neutral_soldiers, sort_order) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", cityArgs);
+            List<Object[]> routeArgs = new ArrayList<>();
+            for (WorldGenerator.Route r : world.routes()) {
+                routeArgs.add(new Object[] {r.from(), r.to()});
+            }
+            jdbc.batchUpdate("INSERT INTO route (from_city, to_city) VALUES (?, ?)", routeArgs);
+            log.info("Seeded world: {} cities, {} routes (seed {})", world.cities().size(), world.routes().size(), seed);
+        });
+    }
+
+    private void load() {
+        season = jdbc.queryForObject("SELECT season_id, season_name, starts_at, ends_at, status FROM world_meta WHERE id = 1",
+                (rs, i) -> new SeasonDto(rs.getString(1), rs.getString(2), rs.getTimestamp(3).toInstant().toString(),
+                        rs.getTimestamp(4).toInstant().toString(), rs.getString(5)));
+        countries = jdbc.query("SELECT id, name, name_zh, color FROM country ORDER BY sort_order",
+                (rs, i) -> new CountryRow(rs.getString(1), rs.getString(2), rs.getString(3), rs.getString(4)));
+        cities = jdbc.query("SELECT id, name, name_zh, x, y, country_id, multiplier, initial, neutral_soldiers "
+                        + "FROM city ORDER BY sort_order",
+                (rs, i) -> new CityDto(rs.getString(1), rs.getString(2), rs.getString(3), rs.getInt(4), rs.getInt(5),
+                        rs.getString(6), rs.getDouble(7), rs.getBoolean(8), rs.getInt(9)));
+        routes = jdbc.query("SELECT from_city, to_city FROM route ORDER BY from_city, to_city",
+                (rs, i) -> new RouteDto(rs.getString(1), rs.getString(2)));
+        Map<String, CityDto> byId = new LinkedHashMap<>();
+        Map<String, Double> mult = new HashMap<>();
+        for (CityDto c : cities) {
+            byId.put(c.id(), c);
+            mult.put(c.id(), c.multiplier());
+        }
+        cityById = Collections.unmodifiableMap(byId);
+        multipliers = Collections.unmodifiableMap(mult);
+        cities = List.copyOf(cities);
+        routes = List.copyOf(routes);
+    }
+
+    public CityDto city(String id) {
+        return id == null ? null : cityById.get(id);
+    }
+
+    public Map<String, Double> multipliers() {
+        return multipliers;
+    }
+
+    public WorldDto world() {
+        Map<String, Integer> players = new HashMap<>();
+        jdbc.query("SELECT country_id, count(*) FROM player_state GROUP BY country_id",
+                rs -> {
+                    players.put(rs.getString(1), rs.getInt(2));
+                });
+        Map<String, Integer> cityCounts = new HashMap<>();
+        for (CityDto c : cities) {
+            if (c.countryId() != null) {
+                cityCounts.merge(c.countryId(), 1, Integer::sum);
+            }
+        }
+        List<CountryDto> countryDtos = new ArrayList<>();
+        long humans = 0;
+        for (CountryRow c : countries) {
+            int pc = players.getOrDefault(c.id(), 0);
+            humans += pc;
+            countryDtos.add(new CountryDto(c.id(), c.name(), c.nameZh(), c.color(), cityCounts.getOrDefault(c.id(), 0), pc));
+        }
+        return new WorldDto(season, countryDtos, cities, routes, new PopulationDto(humans, 0));
+    }
+}

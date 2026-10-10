@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+set -euo pipefail
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+if ! command -v psql >/dev/null || ! command -v curl >/dev/null; then
+  sudo apt-get update -qq
+  sudo apt-get install -y postgresql curl ca-certificates
+fi
+if [[ ! -x /opt/game-jdk/bin/java ]]; then
+  archive="$(mktemp)"
+  trap 'rm -f "$archive"' EXIT
+  curl -fL --retry 2 'https://api.adoptium.net/v3/binary/latest/25/ga/linux/x64/jdk/hotspot/normal/eclipse' -o "$archive"
+  sudo mkdir -p /opt/game-jdk
+  sudo tar -xzf "$archive" --strip-components=1 -C /opt/game-jdk
+fi
+sudo ln -sf /opt/game-jdk/bin/java /usr/local/bin/java
+sudo ln -sf /opt/game-jdk/bin/javac /usr/local/bin/javac
+export JAVA_HOME=/opt/game-jdk
+cd "$root"
+./mvnw -B -ntp -DskipTests package
+echo 'Toolchain and server build ready. PostgreSQL needs a local game role/database; see README. No database password is stored by setup.'
