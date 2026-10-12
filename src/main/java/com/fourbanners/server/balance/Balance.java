@@ -1,6 +1,7 @@
 package com.fourbanners.server.balance;
 
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -9,8 +10,9 @@ import com.fourbanners.server.economy.BuildingType;
 import com.fourbanners.server.economy.UnitType;
 
 /**
- * Startup-configurable economy balance. Loaded from {@code GAME_BALANCE_PATH} (or the bundled
- * defaults) and validated; every numeric value must be finite, non-negative and bounded.
+ * Live economy balance. The effective copy lives in {@code balance_state} (PostgreSQL) and is
+ * changed by admin publication or an explicitly changed {@code GAME_BALANCE_PATH} file; every
+ * numeric value must be present, finite, non-negative and bounded.
  */
 public record Balance(
         long landCost,
@@ -25,15 +27,17 @@ public record Balance(
         Map<String, UnitDef> units,
         Starter starter,
         Map<String, Double> rarityWeights,
-        Map<String, LeaderProfile> leaderProfiles) {
-
-    public static final int MAX_BUILDING_LEVEL = 4;
+        Map<String, LeaderProfile> leaderProfiles,
+        Rules rules) {
     public static final int SLOTS = 16;
     public static final int TIERS = 4;
     public static final List<String> RARITIES = List.of("S", "A", "B", "C", "D", "E");
 
     static final long MAX_AMOUNT = 1_000_000_000L;
     static final double MAX_RATE = 1_000_000d;
+    static final double MAX_MULTIPLIER = 100d;
+    static final double MAX_FEE_RATE = 1000d;
+    static final int MAX_LEVEL_LIMIT = 100;
 
     public record Cost(long money, long wood, long iron, long food) {
         public Cost times(long factor) {
@@ -56,6 +60,57 @@ public record Balance(
     public record LeaderProfile(int statMin, int statMax, double growthMin, double growthMax) {
     }
 
+    /**
+     * Timing, level and multiplier rules. {@code productionMultiplier} scales every building's
+     * {@code baseProductionPerHour}; production buildings (those with a resource) cap at
+     * {@code resourceMaxLevel}, all others at {@code otherMaxLevel}.
+     */
+    public record Rules(
+            double productionMultiplier,
+            int resourceMaxLevel,
+            int otherMaxLevel,
+            long buildingSecondsPerLevel,
+            long trainingSecondsPerSoldier,
+            long transferSecondsPerRoute,
+            double transferMoneyPerResource,
+            Map<String, Integer> travelSecondsPerRoute) {
+
+        public static Rules defaults() {
+            return new Rules(2, 10, 4, 60, 2, 60, 0.1, travel());
+        }
+
+        /**
+         * Rules implied by a balance stored before rules existed: single production rate and level 4
+         * everywhere. Used only to settle elapsed time before upgrading to {@link #defaults()}.
+         */
+        public static Rules legacy() {
+            return new Rules(1, 4, 4, 60, 2, 60, 0.1, travel());
+        }
+
+        private static Map<String, Integer> travel() {
+            Map<String, Integer> m = new LinkedHashMap<>();
+            m.put("INFANTRY", 120);
+            m.put("CAVALRY", 60);
+            m.put("ARCHER", 120);
+            return m;
+        }
+    }
+
+    public Balance withRules(Rules r) {
+        return new Balance(landCost, maxLands, maxLeaders, recruitCost, recruitCooldownSeconds, baseCapacity,
+                warehouseCapacityPerLevel, dailyMoneyByLevel, buildings, units, starter, rarityWeights, leaderProfiles, r);
+    }
+
+    /** Maximum level: production buildings use {@code rules.resourceMaxLevel}, others {@code rules.otherMaxLevel}. */
+    public int maxLevel(BuildingType type) {
+        return type.resource() != null ? rules.resourceMaxLevel() : rules.otherMaxLevel();
+    }
+
+    /** Displayed/effective per-level hourly production including the production multiplier. */
+    public double effectiveProductionPerHour(BuildingType type) {
+        return building(type).baseProductionPerHour() * rules.productionMultiplier();
+    }
+
     public BuildingDef building(BuildingType type) {
         return buildings.get(type.name());
     }
@@ -71,6 +126,24 @@ public record Balance(
 
     /** Throws {@link IllegalStateException} describing the first invalid value. */
     public void validate() {
+        require(rules != null, "rules missing");
+        require(Double.isFinite(rules.productionMultiplier()) && rules.productionMultiplier() >= 0
+                && rules.productionMultiplier() <= MAX_MULTIPLIER, "rules.productionMultiplier must be a finite value within 0.." + MAX_MULTIPLIER);
+        range("rules.resourceMaxLevel", rules.resourceMaxLevel(), 1, MAX_LEVEL_LIMIT);
+        range("rules.otherMaxLevel", rules.otherMaxLevel(), 1, MAX_LEVEL_LIMIT);
+        range("rules.buildingSecondsPerLevel", rules.buildingSecondsPerLevel(), 0, 30L * 24 * 3600);
+        range("rules.trainingSecondsPerSoldier", rules.trainingSecondsPerSoldier(), 0, 24L * 3600);
+        range("rules.transferSecondsPerRoute", rules.transferSecondsPerRoute(), 0, 7L * 24 * 3600);
+        require(Double.isFinite(rules.transferMoneyPerResource()) && rules.transferMoneyPerResource() >= 0
+                && rules.transferMoneyPerResource() <= MAX_FEE_RATE, "rules.transferMoneyPerResource must be a finite value within 0.." + MAX_FEE_RATE);
+        require(rules.travelSecondsPerRoute() != null && rules.travelSecondsPerRoute().keySet().equals(names(UnitType.values())),
+                "rules.travelSecondsPerRoute must define exactly " + names(UnitType.values()));
+        for (UnitType t : UnitType.values()) {
+            Integer v = rules.travelSecondsPerRoute().get(t.name());
+            require(v != null, "rules.travelSecondsPerRoute." + t + " missing");
+            range("rules.travelSecondsPerRoute." + t, v, 0, 7L * 24 * 3600);
+        }
+
         amount("landCost", landCost);
         range("maxLands", maxLands, 1, 15);
         range("maxLeaders", maxLeaders, 1, 20);
@@ -119,8 +192,9 @@ public record Balance(
             require(b != null, "starter.buildings contains null");
             range("starter.buildings.slot", b.slot(), 0, SLOTS - 1);
             require(slots.add(b.slot()), "starter.buildings slot " + b.slot() + " used twice");
-            require(BuildingType.parse(b.type()) != null, "starter.buildings type " + b.type() + " unknown");
-            range("starter.buildings.level", b.level(), 1, MAX_BUILDING_LEVEL);
+            BuildingType type = BuildingType.parse(b.type());
+            require(type != null, "starter.buildings type " + b.type() + " unknown");
+            range("starter.buildings.level", b.level(), 1, maxLevel(type));
         }
 
         require(rarityWeights != null && rarityWeights.keySet().equals(Set.copyOf(RARITIES)),

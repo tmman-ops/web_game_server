@@ -137,12 +137,16 @@ class WorldApiTest extends IntegrationTestBase {
         assertThat(cat.get("buildings").size()).isEqualTo(8);
         assertThat(cat.get("units").size()).isEqualTo(12);
         for (JsonNode b : cat.get("buildings")) {
-            assertThat(b.get("maxLevel").asInt()).isEqualTo(4);
+            // Production buildings (with a resource) reach level 10; warehouse and barracks stop at 4.
+            assertThat(b.get("maxLevel").asInt()).isEqualTo(b.get("resource").isNull() ? 4 : 10);
             assertThat(b.get("cost").has("money")).isTrue();
         }
         assertThat(cat.get("maxLands").asInt()).isEqualTo(15);
         assertThat(cat.get("maxLeaders").asInt()).isEqualTo(20);
         assertThat(cat.get("recruitCooldownSeconds").asLong()).isPositive();
+        assertThat(cat.get("revision").asLong()).isPositive();
+        assertThat(cat.at("/rules/productionMultiplier").asDouble()).isPositive();
+        assertThat(cat.at("/rules/travelSecondsPerRoute").size()).isEqualTo(3);
     }
 
     private Map<String, Integer> playerCounts() {

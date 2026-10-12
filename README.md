@@ -37,7 +37,9 @@ Flyway applies versioned schema migrations on startup. The world is seeded once 
 | `GAME_BALANCE_PATH` | Optional JSON balance file; defaults to bundled `balance-default.json` |
 | `GAME_WORLD_SEED` | Optional seed for initial world generation only |
 
-Copy `src/main/resources/balance-default.json` to ignored `balance.local.json` to tune prototype values. Restart to load it. Elapsed production is settled using the previously persisted balance before switching to new rates. This is **not** the final live configuration system. Production is private and lazily accrued; money is player-wide, while wood, iron, food, and warehouse caps are per land.
+Use the in-game **Administration** page to publish validated numeric balance changes without restarting. Promote an existing account explicitly in `four_banners`: `UPDATE game_user SET is_admin = TRUE WHERE lower(username) = lower('your_game_username');`, then reload/sign in again. No account is an admin by default. Publication is revision-checked, audited, and settles elapsed production at old rates before switching. Existing paid jobs and marches keep their deadlines. Money is player-wide; wood, iron, food, and caps are per land.
+
+An optional `GAME_BALANCE_PATH` file remains a startup override. Only a changed file replaces persisted admin settings. Start from the current `src/main/resources/balance-default.json`, including its `rules` object; older custom files must be updated. Defaults include 2× production, level-10 producer buildings, 60 seconds × destination building level, 2 seconds per trained soldier, and paid timed transfers.
 
 ## Verify against PostgreSQL
 
@@ -53,6 +55,6 @@ On Windows use `.\mvnw.cmd -B -ntp verify`. Optional overrides are `TEST_DB_URL`
 
 ## Scope and security
 
-Implemented: registration/login/logout, public world/catalogue, private economy, 4×4 building upgrades, supplies, recruitment/cooldowns, reserve training, and persistent sessions. Spring Security protects mutations with CSRF tokens and hashes passwords with PBKDF2. Public authentication has bounded in-memory rate limiting; do not regard that as complete abuse protection.
+Implemented: registration with country choice, login/logout, public world/catalogue, private economy, concurrent timed 4×4 building upgrades, paid timed supplies, recruitment/cooldowns, queued training, live admin balance publication, persisted army formations/positions, friendly travel, and persistent sessions. Spring Security protects mutations with CSRF tokens and hashes passwords with PBKDF2. Public authentication has bounded in-memory rate limiting; do not regard that as complete abuse protection.
 
-**Still pending:** armies, travel, battles, groups, game-controlled AI, conquest, progression, season results, live balance publication, password recovery, and production operations/load testing. Start with trusted testers and unique test passwords. Do not expose PostgreSQL, commit credentials, or deploy this as a finished public war game.
+**Still pending:** authoritative live battles, hostile travel/conquest, groups, game-controlled AI, progression, season results, password recovery, and production operations/load testing. The UI's combat sandbox is browser-only and never mutates real troops or awards kills. See the UI's `docs/data-and-flows.md` for actual schema and sequence diagrams. Start with trusted testers and unique test passwords. Do not expose PostgreSQL, commit credentials, or deploy this as a finished public war game.

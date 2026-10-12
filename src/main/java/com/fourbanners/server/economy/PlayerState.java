@@ -26,6 +26,12 @@ public class PlayerState {
     public Instant recruitAvailableAt;
     public List<Land> lands = new ArrayList<>();
     public List<Leader> leaders = new ArrayList<>();
+    /**
+     * Pending timed jobs (costs already paid), in creation order. Absent in states written before
+     * timed jobs existed, which then deserialize to an empty list. A job is removed exactly when it
+     * completes, in the same transaction that applies its effect.
+     */
+    public List<Job> jobs = new ArrayList<>();
 
     @JsonIgnoreProperties(ignoreUnknown = true)
     public static class Land {
@@ -95,5 +101,36 @@ public class PlayerState {
         public double leadershipGrowth;
         public Instant recruitedAt;
         public String recruitedInCityId;
+    }
+
+    /** A timed BUILD, TRAIN or TRANSFER whose cost was charged when it was queued. */
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    public static class Job {
+        public static final String BUILD = "BUILD";
+        public static final String TRAIN = "TRAIN";
+        public static final String TRANSFER = "TRANSFER";
+        public static final String PENDING = "PENDING";
+        public static final String WAITING_STORAGE = "WAITING_STORAGE";
+
+        public String id;
+        public String kind;
+        public String landId;
+        /** TRANSFER destination; null otherwise. */
+        public String targetLandId;
+        /** Building type (BUILD) or unit type (TRAIN); null for TRANSFER. */
+        public String type;
+        public Integer slot;
+        public Integer targetLevel;
+        public Integer tier;
+        public Integer count;
+        /** Resources paid (BUILD/TRAIN) or carried (TRANSFER). */
+        public long wood;
+        public long iron;
+        public long food;
+        /** Money paid (BUILD/TRAIN cost, TRANSFER fee). */
+        public long moneyCost;
+        public Instant startedAt;
+        public Instant finishesAt;
+        public String status = PENDING;
     }
 }

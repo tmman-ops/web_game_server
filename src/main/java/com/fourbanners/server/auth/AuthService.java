@@ -48,7 +48,7 @@ public class AuthService {
     }
 
     /** Creates the account and its player (country, home city, starter land) atomically. */
-    public GamePrincipal register(String username, String password) {
+    public GamePrincipal register(String username, String password, String chosenCountry) {
         validate(username, password);
         String hash = encoder.encode(password);
         try {
@@ -63,9 +63,18 @@ public class AuthService {
                                 + "FROM country c WHERE EXISTS (SELECT 1 FROM city ci WHERE ci.country_id = c.id) "
                                 + "ORDER BY players, c.sort_order LIMIT 1");
                 String countryId = (String) pick.get("country_id");
+                if (chosenCountry != null) {
+                    List<String> available = jdbc.queryForList(
+                            "SELECT id FROM country WHERE id = ? AND EXISTS "
+                                    + "(SELECT 1 FROM city WHERE country_id = country.id)", String.class, chosenCountry);
+                    if (available.isEmpty()) {
+                        throw ApiException.badRequest("INVALID_COUNTRY", "Choose a surviving country on this server.");
+                    }
+                    countryId = chosenCountry;
+                }
                 String homeCity = jdbc.queryForObject(
-                        "SELECT ci.id FROM city ci WHERE ci.country_id = ? AND ci.initial "
-                                + "ORDER BY (SELECT count(*) FROM player_state p WHERE p.home_city_id = ci.id), ci.sort_order LIMIT 1",
+                        "SELECT ci.id FROM city ci WHERE ci.country_id = ? "
+                                + "ORDER BY ci.initial DESC, (SELECT count(*) FROM player_state p WHERE p.home_city_id = ci.id), ci.sort_order LIMIT 1",
                         String.class, countryId);
                 store.insert(id, countryId, homeCity, economy.newPlayerState(homeCity));
                 return new GamePrincipal(id, username);

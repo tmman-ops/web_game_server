@@ -7,7 +7,10 @@ import java.time.Instant;
 import java.time.LocalDate;
 import java.time.ZoneOffset;
 import java.time.temporal.ChronoUnit;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Deque;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Callable;
@@ -31,13 +34,17 @@ class EconomyApiTest extends IntegrationTestBase {
         return r.body();
     }
 
-    private JsonNode cost(String buildingType) {
+    private JsonNode catalogBuilding(String buildingType) {
         for (JsonNode b : client().get("/api/catalog").body().get("buildings")) {
             if (b.get("type").asText().equals(buildingType)) {
-                return b.get("cost");
+                return b;
             }
         }
         throw new AssertionError(buildingType);
+    }
+
+    private JsonNode cost(String buildingType) {
+        return catalogBuilding(buildingType).get("cost");
     }
 
     private static String landId(JsonNode me) {
@@ -52,6 +59,77 @@ class EconomyApiTest extends IntegrationTestBase {
         return c.post("/api/lands/" + landId + "/build", slot == null ? Map.of("type", type) : Map.of("slot", slot, "type", type));
     }
 
+    /** Advances the game clock until every pending job of the player is due, then returns /api/me. */
+    private JsonNode waitForJobs(ApiClient c) {
+        JsonNode me = me(c);
+        Instant last = null;
+        for (JsonNode j : me.get("jobs")) {
+            Instant f = Instant.parse(j.get("finishesAt").asText());
+            last = last == null || f.isAfter(last) ? f : last;
+        }
+        if (last != null && last.isAfter(clock.instant())) {
+            clock.advance(Duration.between(clock.instant(), last));
+        }
+        return me(c);
+    }
+
+    /** Builds (waiting for income while unaffordable) and waits for completion. */
+    private JsonNode buildAndWait(ApiClient c, String land, int slot, String type) {
+        for (int attempt = 0; attempt < 100; attempt++) {
+            ApiClient.Response r = build(c, land, slot, type);
+            if (r.status() == 200) {
+                return waitForJobs(c);
+            }
+            assertThat(r.code()).as("build %s@%d: %s", type, slot, r.body()).isEqualTo("INSUFFICIENT_RESOURCES");
+            clock.advance(Duration.ofHours(6));
+        }
+        throw new AssertionError("never affordable");
+    }
+
+    private static JsonNode building(JsonNode land, int slot) {
+        for (JsonNode b : land.get("buildings")) {
+            if (b.get("slot").asInt() == slot) {
+                return b;
+            }
+        }
+        return null;
+    }
+
+    private Map<String, String> friendlyCities(JsonNode me) {
+        String country = me.at("/player/countryId").asText();
+        Map<String, String> m = new HashMap<>();
+        for (JsonNode city : client().get("/api/world").body().get("cities")) {
+            if (country.equals(city.get("countryId").asText(null))) {
+                m.put(city.get("id").asText(), city.get("id").asText());
+            }
+        }
+        return m;
+    }
+
+    private String otherFriendlyCity(JsonNode me) {
+        String home = me.at("/lands/0/cityId").asText();
+        return friendlyCities(me).keySet().stream().filter(id -> !id.equals(home)).sorted().findFirst().orElseThrow();
+    }
+
+    private int hops(String from, String to) {
+        Map<String, List<String>> adj = new HashMap<>();
+        for (JsonNode r : client().get("/api/world").body().get("routes")) {
+            adj.computeIfAbsent(r.get("from").asText(), k -> new ArrayList<>()).add(r.get("to").asText());
+            adj.computeIfAbsent(r.get("to").asText(), k -> new ArrayList<>()).add(r.get("from").asText());
+        }
+        Map<String, Integer> dist = new HashMap<>(Map.of(from, 0));
+        Deque<String> q = new ArrayDeque<>(List.of(from));
+        while (!q.isEmpty()) {
+            String c = q.poll();
+            for (String n : adj.getOrDefault(c, List.of())) {
+                if (dist.putIfAbsent(n, dist.get(c) + 1) == null) {
+                    q.add(n);
+                }
+            }
+        }
+        return dist.get(to);
+    }
+
     @Test
     void newAccountGetsStarterLandAndPrivateState() {
         ApiClient c = player("start");
@@ -63,44 +141,81 @@ class EconomyApiTest extends IntegrationTestBase {
         assertThat(land.get("wood").asLong()).isEqualTo(600);
         assertThat(land.get("capacity").asLong()).isEqualTo(4000);
         assertThat(land.get("buildings").size()).isEqualTo(5);
-        assertThat(land.at("/production/wood").asDouble()).isEqualTo(60);
-        assertThat(land.at("/production/money").asDouble()).isEqualTo(40);
+        // Default rules double every base rate (60 wood/h and 40 money/h at level 1).
+        assertThat(land.at("/production/wood").asDouble()).isEqualTo(120);
+        assertThat(land.at("/production/iron").asDouble()).isEqualTo(90);
+        assertThat(land.at("/production/food").asDouble()).isEqualTo(120);
+        assertThat(land.at("/production/money").asDouble()).isEqualTo(80);
         assertThat(me.get("leaders").size()).isZero();
         assertThat(me.get("recruitAvailableAt").isNull()).isTrue();
+        assertThat(me.get("jobs").isArray()).isTrue();
+        assertThat(me.get("jobs").size()).isZero();
     }
 
     @Test
-    void buildChargesCatalogCostsTimesLevelAndEnforcesRules() {
+    void buildIsTimedChargesUpfrontAndEnforcesRules() {
         ApiClient c = player("build");
         JsonNode before = me(c);
         String land = landId(before);
         JsonNode cost = cost("LUMBERYARD");
+        Instant t0 = clock.instant();
 
         JsonNode after = build(c, land, 1, "LUMBERYARD").body();
         assertDeducted(before, after, cost, 1);
+        assertThat(building(after.at("/lands/0"), 1)).as("not built until the job finishes").isNull();
+        assertThat(after.get("jobs").size()).isEqualTo(1);
+        JsonNode job = after.at("/jobs/0");
+        assertThat(job.get("id").asText()).isNotBlank();
+        assertThat(job.get("kind").asText()).isEqualTo("BUILD");
+        assertThat(job.get("landId").asText()).isEqualTo(land);
+        assertThat(job.get("targetLandId").isNull()).isTrue();
+        assertThat(job.get("type").asText()).isEqualTo("LUMBERYARD");
+        assertThat(job.get("slot").asInt()).isEqualTo(1);
+        assertThat(job.get("targetLevel").asInt()).isEqualTo(1);
+        assertThat(job.get("tier").isNull()).isTrue();
+        assertThat(job.get("count").isNull()).isTrue();
+        assertThat(job.get("wood").asLong()).isEqualTo(cost.get("wood").asLong());
+        assertThat(job.get("iron").asLong()).isEqualTo(cost.get("iron").asLong());
+        assertThat(job.get("food").asLong()).isEqualTo(cost.get("food").asLong());
+        assertThat(job.get("moneyCost").asLong()).isEqualTo(cost.get("money").asLong());
+        assertThat(Instant.parse(job.get("startedAt").asText())).isEqualTo(t0);
+        assertThat(Instant.parse(job.get("finishesAt").asText())).isEqualTo(t0.plusSeconds(60));
+        assertThat(job.get("status").asText()).isEqualTo("PENDING");
 
-        for (int level = 2; level <= 4; level++) {
-            JsonNode prev = after;
-            ApiClient.Response r = build(c, land, 1, "LUMBERYARD");
-            assertThat(r.status()).as("upgrade to %d", level).isEqualTo(200);
-            after = r.body();
-            assertDeducted(prev, after, cost, level);
-        }
-        assertThat(after.at("/lands/0/production/wood").asDouble()).isEqualTo(60 + 60 * 4);
+        // The same plot cannot start a second job, whatever the type; nothing is charged.
+        assertThat(build(c, land, 1, "LUMBERYARD").code()).isEqualTo("BUILD_IN_PROGRESS");
+        assertThat(build(c, land, 1, "FARM").code()).isEqualTo("BUILD_IN_PROGRESS");
+        assertThat(me(c)).isEqualTo(after);
 
-        assertThat(build(c, land, 1, "LUMBERYARD").code()).isEqualTo("MAX_LEVEL_REACHED");
-        assertThat(build(c, land, 1, "FARM").code()).isEqualTo("SLOT_OCCUPIED");
+        clock.advance(Duration.ofSeconds(59));
+        assertThat(building(me(c).at("/lands/0"), 1)).isNull();
+        clock.advance(Duration.ofSeconds(1));
+        JsonNode built = me(c);
+        assertThat(building(built.at("/lands/0"), 1).get("level").asInt()).isEqualTo(1);
+        assertThat(built.get("jobs").size()).isZero();
+        // Completion is applied exactly once.
+        assertThat(me(c)).isEqualTo(built);
+        assertThat(me(c).at("/lands/0/buildings").size()).isEqualTo(6);
+
+        JsonNode upgrade = build(c, land, 1, "LUMBERYARD").body();
+        assertDeducted(built, upgrade, cost, 2);
+        assertThat(upgrade.at("/jobs/0/targetLevel").asInt()).isEqualTo(2);
+        assertThat(Instant.parse(upgrade.at("/jobs/0/finishesAt").asText())).isEqualTo(clock.instant().plusSeconds(120));
+        assertThat(building(upgrade.at("/lands/0"), 1).get("level").asInt()).isEqualTo(1);
+
+        assertThat(build(c, land, 5, "FARM").code()).isEqualTo("SLOT_OCCUPIED");
         assertThat(build(c, land, 16, "FARM").code()).isEqualTo("INVALID_SLOT");
         assertThat(build(c, land, -1, "FARM").code()).isEqualTo("INVALID_SLOT");
         assertThat(build(c, land, null, "FARM").code()).isEqualTo("INVALID_SLOT");
         assertThat(build(c, land, 2, "CASTLE").code()).isEqualTo("INVALID_BUILDING_TYPE");
 
-        // All wood was spent on the level-4 upgrade; further wood costs are unaffordable and charge nothing.
-        assertThat(after.at("/lands/0/wood").asLong()).isZero();
-        ApiClient.Response poor = build(c, land, 2, "WAREHOUSE");
+        // A fresh land has no stock: construction there is unaffordable and charges nothing.
+        JsonNode expanded = c.post("/api/lands", Map.of("cityId", otherFriendlyCity(before))).body();
+        String empty = expanded.at("/lands/1/id").asText();
+        ApiClient.Response poor = build(c, empty, 0, "LUMBERYARD");
         assertThat(poor.status()).isEqualTo(409);
         assertThat(poor.code()).isEqualTo("INSUFFICIENT_RESOURCES");
-        assertThat(me(c)).isEqualTo(after);
+        assertThat(me(c)).isEqualTo(expanded);
     }
 
     private static void assertDeducted(JsonNode before, JsonNode after, JsonNode cost, int factor) {
@@ -109,6 +224,54 @@ class EconomyApiTest extends IntegrationTestBase {
             assertThat(before.at("/lands/0/" + r).asLong() - after.at("/lands/0/" + r).asLong())
                     .as(r).isEqualTo(cost.get(r).asLong() * factor);
         }
+    }
+
+    @Test
+    void differentPlotsBuildConcurrentlyAndProductionIsSegmentedAtCompletion() {
+        ApiClient c = player("concur");
+        String land = landId(me(c));
+        assertThat(build(c, land, 1, "LUMBERYARD").status()).isEqualTo(200); // level 1, 60 s
+        JsonNode queued = build(c, land, 6, "IRON_MINE").body();               // level 2, 120 s
+        assertThat(queued.get("jobs").size()).isEqualTo(2);
+        long wood0 = queued.at("/lands/0/wood").asLong();
+        long iron0 = queued.at("/lands/0/iron").asLong();
+
+        clock.advance(Duration.ofHours(1));
+        JsonNode m = me(c);
+        assertThat(m.get("jobs").size()).isZero();
+        assertThat(building(m.at("/lands/0"), 1).get("level").asInt()).isEqualTo(1);
+        assertThat(building(m.at("/lands/0"), 6).get("level").asInt()).isEqualTo(2);
+        // Wood: old lumberyard 120/h for 1 h + new one 120/h from second 60 (118).
+        assertThat(m.at("/lands/0/wood").asLong()).isEqualTo(wood0 + 120 + 118);
+        // Iron: level 1 at 90/h for 120 s (3) + level 2 at 180/h for 3480 s (174).
+        assertThat(m.at("/lands/0/iron").asLong()).isEqualTo(iron0 + 3 + 174);
+        assertThat(m.at("/lands/0/production/wood").asDouble()).isEqualTo(240);
+        assertThat(m.at("/lands/0/production/iron").asDouble()).isEqualTo(180);
+    }
+
+    @Test
+    void productionBuildingsReachLevelTenOthersStopAtFour() {
+        JsonNode catalogLumber = catalogBuilding("LUMBERYARD");
+        assertThat(catalogLumber.get("maxLevel").asInt()).isEqualTo(10);
+        assertThat(catalogLumber.get("baseProductionPerHour").asDouble()).isEqualTo(120);
+        assertThat(catalogBuilding("MARKET").get("maxLevel").asInt()).isEqualTo(10);
+        assertThat(catalogBuilding("WAREHOUSE").get("maxLevel").asInt()).isEqualTo(4);
+        assertThat(catalogBuilding("INFANTRY_BARRACKS").get("maxLevel").asInt()).isEqualTo(4);
+
+        ApiClient c = player("maxlvl");
+        String land = landId(me(c));
+        JsonNode m = null;
+        for (int level = 2; level <= 4; level++) {
+            m = buildAndWait(c, land, 0, "WAREHOUSE");
+        }
+        assertThat(building(m.at("/lands/0"), 0).get("level").asInt()).isEqualTo(4);
+        assertThat(build(c, land, 0, "WAREHOUSE").code()).isEqualTo("MAX_LEVEL_REACHED");
+        for (int level = 2; level <= 10; level++) {
+            m = buildAndWait(c, land, 5, "LUMBERYARD");
+            assertThat(building(m.at("/lands/0"), 5).get("level").asInt()).isEqualTo(level);
+        }
+        assertThat(m.at("/lands/0/production/wood").asDouble()).isEqualTo(120 * 10);
+        assertThat(build(c, land, 5, "LUMBERYARD").code()).isEqualTo("MAX_LEVEL_REACHED");
     }
 
     @Test
@@ -139,11 +302,11 @@ class EconomyApiTest extends IntegrationTestBase {
         clock.advance(Duration.ofHours(2));
         JsonNode m1 = me(c);
         Instant t1 = clock.instant();
-        assertThat(m1.at("/lands/0/wood").asLong()).isEqualTo(600 + 120);
-        assertThat(m1.at("/lands/0/iron").asLong()).isEqualTo(600 + 90);
-        assertThat(m1.at("/lands/0/food").asLong()).isEqualTo(600 + 120);
+        assertThat(m1.at("/lands/0/wood").asLong()).isEqualTo(600 + 240);
+        assertThat(m1.at("/lands/0/iron").asLong()).isEqualTo(600 + 180);
+        assertThat(m1.at("/lands/0/food").asLong()).isEqualTo(600 + 240);
         assertThat(m1.at("/player/money").asLong())
-                .isEqualTo(m0.at("/player/money").asLong() + 80 + DAILY * daysBetween(t0, t1));
+                .isEqualTo(m0.at("/player/money").asLong() + 160 + DAILY * daysBetween(t0, t1));
 
         clock.advance(Duration.ofHours(1000));
         JsonNode m2 = me(c);
@@ -153,7 +316,7 @@ class EconomyApiTest extends IntegrationTestBase {
         assertThat(m2.at("/lands/0/wood").asLong()).isEqualTo(cap);
         assertThat(m2.at("/lands/0/iron").asLong()).isEqualTo(cap);
         assertThat(m2.at("/lands/0/food").asLong()).isEqualTo(cap);
-        long expectedMoney = m1.at("/player/money").asLong() + 40 * 1000 + DAILY * daysBetween(t1, t2);
+        long expectedMoney = m1.at("/player/money").asLong() + 80 * 1000 + DAILY * daysBetween(t1, t2);
         assertThat(m2.at("/player/money").asLong()).isEqualTo(expectedMoney);
         assertThat(m2.at("/player/money").asLong()).isGreaterThan(cap);
 
@@ -163,20 +326,19 @@ class EconomyApiTest extends IntegrationTestBase {
     }
 
     @Test
-    void establishLandInFriendlyCitiesOnly() {
+    void establishLandInFriendlyCitiesAndShipSuppliesOverRoutes() {
         ApiClient c = player("land");
         JsonNode m0 = me(c);
         String country = m0.at("/player/countryId").asText();
         String home = m0.at("/lands/0/cityId").asText();
-        String friendly = null;
+        String friendly = otherFriendlyCity(m0);
         String neutral = null;
         for (JsonNode city : client().get("/api/world").body().get("cities")) {
-            if (country.equals(city.get("countryId").asText(null)) && !city.get("id").asText().equals(home)) {
-                friendly = city.get("id").asText();
-            } else if (city.get("countryId").isNull() && neutral == null) {
+            if (city.get("countryId").isNull() && neutral == null) {
                 neutral = city.get("id").asText();
             }
         }
+        assertThat(country).isNotBlank();
         long landCost = client().get("/api/catalog").body().get("landCost").asLong();
 
         JsonNode m1 = c.post("/api/lands", Map.of("cityId", friendly)).body();
@@ -196,20 +358,37 @@ class EconomyApiTest extends IntegrationTestBase {
         // Expansion must be usable without minting a second starter package.
         String destination = newLand.get("id").asText();
         String transferPath = "/api/lands/" + landId(m0) + "/transfer";
+        int hops = hops(home, friendly);
+        assertThat(hops).isPositive();
         Map<String, Object> supplies = Map.of("targetLandId", destination, "wood", 300, "iron", 100, "food", 50);
         ApiClient.Response sent = c.post(transferPath, supplies);
         assertThat(sent.status()).isEqualTo(200);
         JsonNode supplied = sent.body();
+        // Supplies and the fee ceil(450 x 0.1) = 45 are charged when sent; nothing arrives yet.
         assertThat(supplied.at("/lands/0/wood").asLong()).isEqualTo(300);
-        assertThat(supplied.at("/lands/1/wood").asLong()).isEqualTo(300);
-        assertThat(supplied.at("/lands/1/iron").asLong()).isEqualTo(100);
-        assertThat(supplied.at("/lands/1/food").asLong()).isEqualTo(50);
-        assertThat(supplied.at("/player/money")).isEqualTo(m1.at("/player/money"));
+        assertThat(supplied.at("/lands/0/iron").asLong()).isEqualTo(500);
+        assertThat(supplied.at("/lands/0/food").asLong()).isEqualTo(550);
+        assertThat(supplied.at("/lands/1/wood").asLong()).isZero();
+        assertThat(supplied.at("/player/money").asLong()).isEqualTo(m1.at("/player/money").asLong() - 45);
+        JsonNode job = supplied.at("/jobs/0");
+        assertThat(job.get("kind").asText()).isEqualTo("TRANSFER");
+        assertThat(job.get("landId").asText()).isEqualTo(landId(m0));
+        assertThat(job.get("targetLandId").asText()).isEqualTo(destination);
+        assertThat(job.get("type").isNull()).isTrue();
+        assertThat(job.get("slot").isNull()).isTrue();
+        assertThat(job.get("wood").asLong()).isEqualTo(300);
+        assertThat(job.get("iron").asLong()).isEqualTo(100);
+        assertThat(job.get("food").asLong()).isEqualTo(50);
+        assertThat(job.get("moneyCost").asLong()).isEqualTo(45);
+        assertThat(Instant.parse(job.get("finishesAt").asText())).isEqualTo(clock.instant().plusSeconds(60L * hops));
+
         assertThat(c.post(transferPath, Map.of("targetLandId", destination, "wood", 301, "iron", 0, "food", 0)).code())
                 .isEqualTo("INSUFFICIENT_RESOURCES");
-        assertThat(c.post(transferPath, Map.of("targetLandId", destination, "wood", 1701, "iron", 0, "food", 0)).code())
+        assertThat(c.post(transferPath, Map.of("targetLandId", destination, "wood", 2001, "iron", 0, "food", 0)).code())
                 .isEqualTo("STORAGE_FULL");
         assertThat(c.post(transferPath, Map.of("targetLandId", destination, "wood", -1, "iron", 0, "food", 0)).code())
+                .isEqualTo("INVALID_TRANSFER");
+        assertThat(c.post(transferPath, Map.of("targetLandId", landId(m0), "wood", 1, "iron", 0, "food", 0)).code())
                 .isEqualTo("INVALID_TRANSFER");
         assertThat(c.post(transferPath, Map.of("targetLandId", destination, "wood", 0.5, "iron", 0, "food", 0)).code())
                 .isEqualTo("MALFORMED_REQUEST");
@@ -218,7 +397,55 @@ class EconomyApiTest extends IntegrationTestBase {
         assertThat(c.post(transferPath, Map.of("targetLandId", landId(me(outsider)), "wood", 1, "iron", 0, "food", 0)).code())
                 .isEqualTo("LAND_NOT_FOUND");
         assertThat(me(c)).isEqualTo(supplied);
+
+        clock.advance(Duration.ofSeconds(60L * hops - 1));
+        assertThat(me(c).at("/lands/1/wood").asLong()).isZero();
+        clock.advance(Duration.ofSeconds(1));
+        JsonNode arrived = me(c);
+        assertThat(arrived.get("jobs").size()).isZero();
+        assertThat(arrived.at("/lands/1/wood").asLong()).isEqualTo(300);
+        assertThat(arrived.at("/lands/1/iron").asLong()).isEqualTo(100);
+        assertThat(arrived.at("/lands/1/food").asLong()).isEqualTo(50);
         assertThat(build(c, destination, 0, "LUMBERYARD").status()).isEqualTo(200);
+    }
+
+    @Test
+    void arrivalWaitsForStorageInsteadOfDiscarding() {
+        ApiClient c = player("wait");
+        JsonNode m0 = me(c);
+        String home = landId(m0);
+        String friendly = otherFriendlyCity(m0);
+        JsonNode m1 = c.post("/api/lands", Map.of("cityId", friendly)).body();
+        String dest = m1.at("/lands/1/id").asText();
+        int hops = hops(m0.at("/lands/0/cityId").asText(), friendly);
+        clock.advance(Duration.ofHours(20)); // home stock grows to 3000 wood
+
+        String path = "/api/lands/" + home + "/transfer";
+        assertThat(c.post(path, Map.of("targetLandId", dest, "wood", 1500, "iron", 0, "food", 0)).status()).isEqualTo(200);
+        JsonNode sent = c.post(path, Map.of("targetLandId", dest, "wood", 1000, "iron", 0, "food", 0)).body();
+        long moneyAfterSend = sent.at("/player/money").asLong();
+
+        clock.advance(Duration.ofSeconds(60L * hops));
+        JsonNode m2 = me(c);
+        // The first shipment fits (1500/2000); the second would overflow, so it waits whole.
+        assertThat(m2.at("/lands/1/wood").asLong()).isEqualTo(1500);
+        assertThat(m2.get("jobs").size()).isEqualTo(1);
+        assertThat(m2.at("/jobs/0/status").asText()).isEqualTo("WAITING_STORAGE");
+        assertThat(m2.at("/jobs/0/wood").asLong()).isEqualTo(1000);
+        assertThat(m2.at("/jobs/0/moneyCost").asLong()).isEqualTo(100);
+        assertThat(m2.at("/player/money").asLong()).isGreaterThanOrEqualTo(moneyAfterSend);
+        clock.advance(Duration.ofHours(5));
+        JsonNode m3 = me(c);
+        assertThat(m3.at("/lands/1/wood").asLong()).isEqualTo(1500);
+        assertThat(m3.at("/jobs/0/status").asText()).isEqualTo("WAITING_STORAGE");
+
+        // Freeing space delivers the waiting shipment in full, in the same request.
+        JsonNode m4 = c.post("/api/lands/" + dest + "/transfer", Map.of("targetLandId", home, "wood", 600, "iron", 0, "food", 0)).body();
+        assertThat(m4.at("/lands/1/wood").asLong()).isEqualTo(1500 - 600 + 1000);
+        assertThat(m4.get("jobs").size()).isEqualTo(1);
+        assertThat(m4.at("/jobs/0/targetLandId").asText()).isEqualTo(home);
+        assertThat(m4.at("/jobs/0/status").asText()).isEqualTo("PENDING");
+        assertThat(m4.at("/player/money").asLong()).isEqualTo(m3.at("/player/money").asLong() - 60);
     }
 
     @Test
@@ -226,13 +453,7 @@ class EconomyApiTest extends IntegrationTestBase {
         ApiClient c = player("recr");
         JsonNode m0 = me(c);
         String home = m0.at("/lands/0/cityId").asText();
-        String country = m0.at("/player/countryId").asText();
-        String otherFriendly = null;
-        for (JsonNode city : client().get("/api/world").body().get("cities")) {
-            if (country.equals(city.get("countryId").asText(null)) && !city.get("id").asText().equals(home)) {
-                otherFriendly = city.get("id").asText();
-            }
-        }
+        String otherFriendly = otherFriendlyCity(m0);
         JsonNode catalog = client().get("/api/catalog").body();
         long recruitCost = catalog.get("recruitCost").asLong();
         long cooldown = catalog.get("recruitCooldownSeconds").asLong();
@@ -305,22 +526,67 @@ class EconomyApiTest extends IntegrationTestBase {
     }
 
     @Test
-    void trainingRequiresBarracksTierAndChargesPerSoldier() {
+    void concurrentBuildsOnTheSamePlotQueueOnlyOne() throws Exception {
+        ApiClient c = player("plotrace");
+        JsonNode m0 = me(c);
+        String land = landId(m0);
+        ExecutorService pool = Executors.newFixedThreadPool(4);
+        try {
+            List<Callable<ApiClient.Response>> calls = new ArrayList<>();
+            for (int i = 0; i < 4; i++) {
+                calls.add(() -> build(c, land, 3, "FARM"));
+            }
+            int ok = 0;
+            for (Future<ApiClient.Response> f : pool.invokeAll(calls)) {
+                ApiClient.Response r = f.get();
+                if (r.status() == 200) {
+                    ok++;
+                } else {
+                    assertThat(r.code()).isEqualTo("BUILD_IN_PROGRESS");
+                }
+            }
+            assertThat(ok).isEqualTo(1);
+        } finally {
+            pool.shutdownNow();
+        }
+        JsonNode m1 = me(c);
+        assertThat(m1.get("jobs").size()).isEqualTo(1);
+        assertThat(m1.at("/player/money").asLong()).isEqualTo(m0.at("/player/money").asLong() - cost("FARM").get("money").asLong());
+    }
+
+    @Test
+    void trainingIsTimedSerializedPerTroopTypeAndChargedUpfront() {
         ApiClient c = player("train");
         String land = landId(me(c));
         String path = "/api/lands/" + land + "/train";
 
         assertThat(c.post(path, Map.of("type", "INFANTRY", "tier", 1, "count", 10)).code()).isEqualTo("BARRACKS_REQUIRED");
         assertThat(build(c, land, 2, "INFANTRY_BARRACKS").status()).isEqualTo(200);
-        JsonNode before = me(c);
+        assertThat(c.post(path, Map.of("type", "INFANTRY", "tier", 1, "count", 10)).code())
+                .as("barracks still under construction").isEqualTo("BARRACKS_REQUIRED");
+        JsonNode before = waitForJobs(c);
+        Instant t0 = clock.instant();
 
         JsonNode after = c.post(path, Map.of("type", "INFANTRY", "tier", 1, "count", 10)).body();
-        assertThat(after.at("/lands/0/soldiers/0/type").asText()).isEqualTo("INFANTRY");
-        assertThat(after.at("/lands/0/soldiers/0/tier").asInt()).isEqualTo(1);
-        assertThat(after.at("/lands/0/soldiers/0/count").asLong()).isEqualTo(10);
+        assertThat(after.at("/lands/0/soldiers").size()).isZero();
         assertThat(before.at("/lands/0/wood").asLong() - after.at("/lands/0/wood").asLong()).isEqualTo(30);
         assertThat(before.at("/lands/0/iron").asLong() - after.at("/lands/0/iron").asLong()).isEqualTo(20);
         assertThat(before.at("/lands/0/food").asLong() - after.at("/lands/0/food").asLong()).isEqualTo(50);
+        JsonNode job = after.at("/jobs/0");
+        assertThat(job.get("kind").asText()).isEqualTo("TRAIN");
+        assertThat(job.get("type").asText()).isEqualTo("INFANTRY");
+        assertThat(job.get("tier").asInt()).isEqualTo(1);
+        assertThat(job.get("count").asInt()).isEqualTo(10);
+        assertThat(job.get("slot").isNull()).isTrue();
+        assertThat(job.get("wood").asLong()).isEqualTo(30);
+        assertThat(Instant.parse(job.get("startedAt").asText())).isEqualTo(t0);
+        assertThat(Instant.parse(job.get("finishesAt").asText())).isEqualTo(t0.plusSeconds(20));
+
+        // A second batch of the same troop type starts when the first finishes.
+        JsonNode queued = c.post(path, Map.of("type", "INFANTRY", "tier", 1, "count", 5)).body();
+        JsonNode second = queued.at("/jobs/1");
+        assertThat(Instant.parse(second.get("startedAt").asText())).isEqualTo(t0.plusSeconds(20));
+        assertThat(Instant.parse(second.get("finishesAt").asText())).isEqualTo(t0.plusSeconds(30));
 
         assertThat(c.post(path, Map.of("type", "INFANTRY", "tier", 2, "count", 1)).code()).isEqualTo("TIER_LOCKED");
         assertThat(c.post(path, Map.of("type", "CAVALRY", "tier", 1, "count", 1)).code()).isEqualTo("BARRACKS_REQUIRED");
@@ -329,18 +595,24 @@ class EconomyApiTest extends IntegrationTestBase {
         assertThat(c.post(path, Map.of("type", "INFANTRY", "tier", 5, "count", 1)).code()).isEqualTo("INVALID_TIER");
         assertThat(c.post(path, Map.of("type", "DRAGON", "tier", 1, "count", 1)).code()).isEqualTo("INVALID_UNIT_TYPE");
         assertThat(c.post(path, Map.of("type", "INFANTRY", "tier", 1, "count", 1000)).code()).isEqualTo("INSUFFICIENT_RESOURCES");
-        assertThat(me(c)).isEqualTo(after);
+        assertThat(me(c)).isEqualTo(queued);
 
-        clock.advance(Duration.ofHours(1));
-        assertThat(build(c, land, 2, "INFANTRY_BARRACKS").status()).isEqualTo(200);
-        JsonNode t2 = c.post(path, Map.of("type", "INFANTRY", "tier", 2, "count", 5)).body();
+        clock.advance(Duration.ofSeconds(20));
+        JsonNode first = me(c);
+        assertThat(first.at("/lands/0/soldiers/0/count").asLong()).isEqualTo(10);
+        assertThat(first.get("jobs").size()).isEqualTo(1);
+        clock.advance(Duration.ofSeconds(10));
+        JsonNode both = me(c);
+        assertThat(both.at("/lands/0/soldiers/0/count").asLong()).isEqualTo(15);
+        assertThat(both.get("jobs").size()).isZero();
+
+        buildAndWait(c, land, 2, "INFANTRY_BARRACKS");
+        assertThat(c.post(path, Map.of("type", "INFANTRY", "tier", 2, "count", 5)).status()).isEqualTo(200);
+        JsonNode t2 = waitForJobs(c);
         JsonNode soldiers = t2.at("/lands/0/soldiers");
         assertThat(soldiers.size()).isEqualTo(2);
         assertThat(soldiers.get(1).get("tier").asInt()).isEqualTo(2);
         assertThat(soldiers.get(1).get("count").asLong()).isEqualTo(5);
-        clock.advance(Duration.ofHours(1));
-        JsonNode more = c.post(path, Map.of("type", "INFANTRY", "tier", 1, "count", 3)).body();
-        assertThat(more.at("/lands/0/soldiers/0/count").asLong()).isEqualTo(13);
     }
 
     @Test

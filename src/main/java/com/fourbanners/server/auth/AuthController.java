@@ -21,15 +21,16 @@ import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RestController;
 
 import com.fourbanners.server.api.ApiException;
+import com.fourbanners.server.admin.AdminAccess;
 import com.fourbanners.server.config.GameProperties;
 
 @RestController
 public class AuthController {
 
-    public record Credentials(String username, String password) {
+    public record Credentials(String username, String password, String countryId) {
     }
 
-    public record UserDto(String id, String username) {
+    public record UserDto(String id, String username, boolean admin) {
     }
 
     public record SessionResponse(boolean authenticated, String csrfToken, UserDto user) {
@@ -40,14 +41,16 @@ public class AuthController {
     private final SecurityContextRepository contextRepo;
     private final HttpSessionCsrfTokenRepository csrfRepo;
     private final GameProperties props;
+    private final AdminAccess adminAccess;
 
     public AuthController(AuthService auth, AuthThrottle throttle, SecurityContextRepository contextRepo,
-                          HttpSessionCsrfTokenRepository csrfRepo, GameProperties props) {
+                          HttpSessionCsrfTokenRepository csrfRepo, GameProperties props, AdminAccess adminAccess) {
         this.auth = auth;
         this.throttle = throttle;
         this.contextRepo = contextRepo;
         this.csrfRepo = csrfRepo;
         this.props = props;
+        this.adminAccess = adminAccess;
     }
 
     @GetMapping("/api/session")
@@ -55,7 +58,7 @@ public class AuthController {
         CsrfToken token = (CsrfToken) request.getAttribute(CsrfToken.class.getName());
         String csrf = token != null ? token.getToken() : null;
         if (authentication != null && authentication.getPrincipal() instanceof GamePrincipal p) {
-            return new SessionResponse(true, csrf, new UserDto(String.valueOf(p.userId()), p.username()));
+            return new SessionResponse(true, csrf, new UserDto(String.valueOf(p.userId()), p.username(), adminAccess.isAdmin(p.userId())));
         }
         return new SessionResponse(false, csrf, null);
     }
@@ -64,14 +67,14 @@ public class AuthController {
     SessionResponse register(@RequestBody(required = false) Credentials body, HttpServletRequest request,
                              HttpServletResponse response) {
         throttle.checkRegistrationAllowed(request.getRemoteAddr());
-        Credentials c = body != null ? body : new Credentials(null, null);
-        return signIn(auth.register(c.username(), c.password()), request, response);
+        Credentials c = body != null ? body : new Credentials(null, null, null);
+        return signIn(auth.register(c.username(), c.password(), c.countryId()), request, response);
     }
 
     @PostMapping("/api/auth/login")
     SessionResponse login(@RequestBody(required = false) Credentials body, HttpServletRequest request,
                           HttpServletResponse response) {
-        Credentials c = body != null ? body : new Credentials(null, null);
+        Credentials c = body != null ? body : new Credentials(null, null, null);
         throttle.checkLoginAllowed(request.getRemoteAddr(), c.username());
         GamePrincipal p;
         try {
@@ -108,6 +111,6 @@ public class AuthController {
         // Rotate the CSRF token on authentication.
         CsrfToken fresh = csrfRepo.generateToken(request);
         csrfRepo.saveToken(fresh, request, response);
-        return new SessionResponse(true, fresh.getToken(), new UserDto(String.valueOf(p.userId()), p.username()));
+        return new SessionResponse(true, fresh.getToken(), new UserDto(String.valueOf(p.userId()), p.username(), adminAccess.isAdmin(p.userId())));
     }
 }

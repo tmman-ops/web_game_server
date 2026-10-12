@@ -19,6 +19,7 @@ import com.fourbanners.server.economy.UnitType;
 @RestController
 public class PublicController {
 
+    /** {@code baseProductionPerHour} already includes {@code rules.productionMultiplier}. */
     public record BuildingCatalog(String type, String resource, double baseProductionPerHour, Balance.Cost cost, int maxLevel) {
     }
 
@@ -27,7 +28,7 @@ public class PublicController {
 
     public record Catalog(List<BuildingCatalog> buildings, List<UnitCatalog> units, long recruitCost,
                           long recruitCooldownSeconds, long landCost, int maxLands, int maxLeaders, long baseCapacity,
-                          long warehouseCapacityPerLevel) {
+                          long warehouseCapacityPerLevel, Balance.Rules rules, long revision) {
     }
 
     private final WorldService world;
@@ -57,12 +58,13 @@ public class PublicController {
 
     @GetMapping("/api/catalog")
     Catalog catalog() {
-        Balance b = balances.current();
+        BalanceService.Snapshot snap = balances.snapshot();
+        Balance b = snap.balance();
         List<BuildingCatalog> buildings = new ArrayList<>();
         for (BuildingType t : BuildingType.values()) {
             Balance.BuildingDef d = b.building(t);
-            buildings.add(new BuildingCatalog(t.name(), t.resource(), d.baseProductionPerHour(), d.cost(),
-                    Balance.MAX_BUILDING_LEVEL));
+            buildings.add(new BuildingCatalog(t.name(), t.resource(), b.effectiveProductionPerHour(t), d.cost(),
+                    b.maxLevel(t)));
         }
         List<UnitCatalog> units = new ArrayList<>();
         for (UnitType t : UnitType.values()) {
@@ -71,6 +73,6 @@ public class PublicController {
             }
         }
         return new Catalog(buildings, units, b.recruitCost(), b.recruitCooldownSeconds(), b.landCost(), b.maxLands(),
-                b.maxLeaders(), b.baseCapacity(), b.warehouseCapacityPerLevel());
+                b.maxLeaders(), b.baseCapacity(), b.warehouseCapacityPerLevel(), b.rules(), snap.revision());
     }
 }

@@ -58,5 +58,15 @@
     "C": { "statMin": 48, "statMax": 60, "growthMin": 1.6, "growthMax": 2.3 },
     "D": { "statMin": 42, "statMax": 54, "growthMin": 1.2, "growthMax": 1.9 },
     "E": { "statMin": 36, "statMax": 48, "growthMin": 0.8, "growthMax": 1.5 }
+  },
+  "rules": {
+    "productionMultiplier": 2,
+    "resourceMaxLevel": 10,
+    "otherMaxLevel": 4,
+    "buildingSecondsPerLevel": 60,
+    "trainingSecondsPerSoldier": 2,
+    "transferSecondsPerRoute": 60,
+    "transferMoneyPerResource": 0.1,
+    "travelSecondsPerRoute": { "INFANTRY": 120, "CAVALRY": 60, "ARCHER": 120 }
   }
 }

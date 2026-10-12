@@ -1,15 +1,21 @@
 package com.fourbanners.server.economy;
 
+import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.ZoneOffset;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Comparator;
+import java.util.Deque;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ThreadLocalRandom;
-import java.util.function.Consumer;
 
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
@@ -21,19 +27,27 @@ import com.fourbanners.server.balance.BalanceService;
 import com.fourbanners.server.world.WorldService;
 
 /**
- * Private economy commands. Each public method is one transaction: lock the player's row,
- * settle elapsed production at the current (pre-change) rates, validate, mutate, save.
+ * Private economy commands. Each public method is one transaction: share-lock and read the
+ * effective balance, lock the player's row, settle elapsed production and due jobs, validate,
+ * mutate, settle again at the same instant (zero-duration jobs, waiting deliveries), save.
  * Validation failures throw before saving, so a rejected command spends nothing.
+ *
+ * <p>Build, train and transfer are timed jobs: all costs are charged when queued and the effect
+ * is applied once at {@code finishesAt} by {@link Production#settle}. Durations and costs are
+ * fixed at queue time; later balance publications do not change queued jobs.
  */
 @Service
 public class EconomyService {
 
     private static final double EPSILON = 1e-6;
+    /** Bound on queued jobs per player (keeps the JSONB aggregate small). */
+    static final int MAX_PENDING_JOBS = 200;
 
     private final PlayerStateStore store;
     private final BalanceService balances;
     private final WorldService world;
     private final Clock clock;
+    private volatile Map<String, List<String>> adjacency;
 
     public EconomyService(PlayerStateStore store, BalanceService balances, WorldService world, Clock clock) {
         this.store = store;
@@ -65,15 +79,16 @@ public class EconomyService {
 
     @Transactional
     public MeResponse me(long userId) {
-        return mutate(userId, s -> {
+        return mutate(userId, op -> {
         });
     }
 
     @Transactional
     public MeResponse establishLand(long userId, String cityId) {
-        return mutateWithContext(userId, (ctx, s) -> {
-            Balance b = balances.current();
-            WorldService.CityDto city = friendlyCity(ctx.countryId(), cityId);
+        return mutate(userId, op -> {
+            Balance b = op.balance();
+            PlayerState s = op.state();
+            WorldService.CityDto city = friendlyCity(op.ctx().countryId(), cityId);
             if (s.lands.size() >= b.maxLands()) {
                 throw ApiException.conflict("LAND_LIMIT_REACHED", "You already own the maximum of " + b.maxLands() + " lands.");
             }
@@ -83,14 +98,20 @@ public class EconomyService {
                 }
             }
             spend(s, null, new Balance.Cost(b.landCost(), 0, 0, 0));
-            s.lands.add(newLand(city.id(), clock.instant()));
+            s.lands.add(newLand(city.id(), op.now()));
         });
     }
 
+    /**
+     * Queues construction (target level 1) or an upgrade. Different slots may build concurrently;
+     * a slot with a pending job is rejected with {@code BUILD_IN_PROGRESS}. Duration is
+     * {@code rules.buildingSecondsPerLevel x targetLevel}; cost is {@code cost x targetLevel}.
+     */
     @Transactional
     public MeResponse build(long userId, String landId, Integer slot, String typeName) {
-        return mutate(userId, (s) -> {
-            Balance b = balances.current();
+        return mutate(userId, op -> {
+            Balance b = op.balance();
+            PlayerState s = op.state();
             PlayerState.Land land = ownLand(s, landId);
             if (slot == null || slot < 0 || slot >= Balance.SLOTS) {
                 throw ApiException.badRequest("INVALID_SLOT", "Slot must be an integer from 0 to 15.");
@@ -99,32 +120,40 @@ public class EconomyService {
             if (type == null) {
                 throw ApiException.badRequest("INVALID_BUILDING_TYPE", "Unknown building type.");
             }
+            for (PlayerState.Job j : s.jobs) {
+                if (PlayerState.Job.BUILD.equals(j.kind) && land.id.equals(j.landId) && slot.equals(j.slot)) {
+                    throw ApiException.conflict("BUILD_IN_PROGRESS", "This slot already has construction in progress.");
+                }
+            }
             PlayerState.Building existing = land.buildingAt(slot);
             int targetLevel;
             if (existing == null) {
                 targetLevel = 1;
             } else if (!existing.type.equals(type.name())) {
                 throw ApiException.conflict("SLOT_OCCUPIED", "This slot already holds a different building.");
-            } else if (existing.level >= Balance.MAX_BUILDING_LEVEL) {
+            } else if (existing.level >= b.maxLevel(type)) {
                 throw ApiException.conflict("MAX_LEVEL_REACHED", "This building is already at the maximum level.");
             } else {
                 targetLevel = existing.level + 1;
             }
-            spend(s, land, b.building(type).cost().times(targetLevel));
-            if (existing == null) {
-                land.buildings.add(new PlayerState.Building(slot, type.name(), 1));
-                land.buildings.sort(Comparator.comparingInt(x -> x.slot));
-            } else {
-                existing.level = targetLevel;
-            }
+            requireJobCapacity(s);
+            Balance.Cost cost = b.building(type).cost().times(targetLevel);
+            spend(s, land, cost);
+            PlayerState.Job job = newJob(PlayerState.Job.BUILD, land.id, cost, op.now(),
+                    op.now().plusSeconds(b.rules().buildingSecondsPerLevel() * targetLevel));
+            job.type = type.name();
+            job.slot = slot;
+            job.targetLevel = targetLevel;
+            s.jobs.add(job);
         });
     }
 
     @Transactional
     public MeResponse recruit(long userId, String cityId) {
-        return mutateWithContext(userId, (ctx, s) -> {
-            Balance b = balances.current();
-            WorldService.CityDto city = friendlyCity(ctx.countryId(), cityId);
+        return mutate(userId, op -> {
+            Balance b = op.balance();
+            PlayerState s = op.state();
+            WorldService.CityDto city = friendlyCity(op.ctx().countryId(), cityId);
             boolean hasLand = s.lands.stream().anyMatch(l -> l.cityId.equals(city.id()));
             if (!hasLand) {
                 throw ApiException.conflict("NO_LAND_IN_CITY", "You need a land in this city to recruit here.");
@@ -132,7 +161,7 @@ public class EconomyService {
             if (s.leaders.size() >= b.maxLeaders()) {
                 throw ApiException.conflict("LEADER_LIMIT_REACHED", "You already have the maximum of " + b.maxLeaders() + " leaders.");
             }
-            Instant now = clock.instant();
+            Instant now = op.now();
             if (s.recruitAvailableAt != null && now.isBefore(s.recruitAvailableAt)) {
                 throw ApiException.conflict("RECRUIT_COOLDOWN", "Recruitment is on cooldown until " + s.recruitAvailableAt + ".");
             }
@@ -142,10 +171,15 @@ public class EconomyService {
         });
     }
 
+    /**
+     * Queues a training batch. Batches of the same troop type on the same land run one after
+     * another; each takes {@code rules.trainingSecondsPerSoldier x count}.
+     */
     @Transactional
     public MeResponse train(long userId, String landId, String typeName, Integer tier, Integer count) {
-        return mutate(userId, s -> {
-            Balance b = balances.current();
+        return mutate(userId, op -> {
+            Balance b = op.balance();
+            PlayerState s = op.state();
             PlayerState.Land land = ownLand(s, landId);
             UnitType type = UnitType.parse(typeName);
             if (type == null) {
@@ -169,62 +203,149 @@ public class EconomyService {
             if (barracks < tier) {
                 throw ApiException.conflict("TIER_LOCKED", "Tier " + tier + " requires a " + type.building() + " of level " + tier + ".");
             }
-            spend(s, land, b.unitCost(type, tier).times(count));
-            for (PlayerState.SoldierStack st : land.soldiers) {
-                if (st.type.equals(type.name()) && st.tier == tier) {
-                    st.count += count;
-                    return;
+            requireJobCapacity(s);
+            Balance.Cost cost = b.unitCost(type, tier).times(count);
+            spend(s, land, cost);
+            Instant start = op.now();
+            for (PlayerState.Job j : s.jobs) {
+                if (PlayerState.Job.TRAIN.equals(j.kind) && land.id.equals(j.landId) && type.name().equals(j.type)
+                        && j.finishesAt.isAfter(start)) {
+                    start = j.finishesAt;
                 }
             }
-            land.soldiers.add(new PlayerState.SoldierStack(type.name(), tier, count));
-            land.soldiers.sort(Comparator.<PlayerState.SoldierStack, String>comparing(x -> x.type).thenComparingInt(x -> x.tier));
+            PlayerState.Job job = newJob(PlayerState.Job.TRAIN, land.id, cost, start,
+                    start.plusSeconds(b.rules().trainingSecondsPerSoldier() * count));
+            job.type = type.name();
+            job.tier = tier;
+            job.count = count;
+            s.jobs.add(job);
         });
     }
 
-    /** Instant prototype logistics; both sides are locked in the same player's transaction. */
+    /**
+     * Ships supplies between two distinct owned lands in friendly cities. Charges the supplies and
+     * a fee of {@code ceil(total x rules.transferMoneyPerResource)} money up front; arrival is after
+     * {@code shortest route hops x rules.transferSecondsPerRoute}. A delivery that does not fit
+     * waits ({@code WAITING_STORAGE}) instead of discarding anything.
+     */
     @Transactional
     public MeResponse transfer(long userId, String sourceId, String targetId, Integer wood, Integer iron, Integer food) {
-        return mutateWithContext(userId, (ctx, s) -> {
+        return mutate(userId, op -> {
+            Balance b = op.balance();
+            PlayerState s = op.state();
             PlayerState.Land source = ownLand(s, sourceId);
             PlayerState.Land target = ownLand(s, targetId);
-            friendlyCity(ctx.countryId(), source.cityId);
-            friendlyCity(ctx.countryId(), target.cityId);
+            friendlyCity(op.ctx().countryId(), source.cityId);
+            friendlyCity(op.ctx().countryId(), target.cityId);
             if (source == target || wood == null || iron == null || food == null
                     || wood < 0 || iron < 0 || food < 0 || wood > 1_000_000 || iron > 1_000_000 || food > 1_000_000
                     || (long) wood + iron + food == 0) {
                 throw ApiException.badRequest("INVALID_TRANSFER", "Choose another owned land and positive whole-number supplies.");
             }
-            long cap = Production.capacity(target, balances.current());
-            if (target.wood + wood > cap || target.iron + iron > cap || target.food + food > cap) {
-                throw ApiException.conflict("STORAGE_FULL", "The destination has insufficient warehouse capacity.");
+            long cap = Production.capacity(target, b);
+            if (wood > cap || iron > cap || food > cap) {
+                throw ApiException.conflict("STORAGE_FULL", "A shipment cannot exceed the destination's warehouse capacity.");
             }
-            spend(s, source, new Balance.Cost(0, wood, iron, food));
-            target.wood += wood;
-            target.iron += iron;
-            target.food += food;
+            int hops = hops(source.cityId, target.cityId);
+            if (hops < 0) {
+                throw ApiException.conflict("NO_ROUTE", "No route connects these cities.");
+            }
+            requireJobCapacity(s);
+            long total = (long) wood + iron + food;
+            long fee = BigDecimal.valueOf(b.rules().transferMoneyPerResource()).multiply(BigDecimal.valueOf(total))
+                    .setScale(0, RoundingMode.CEILING).longValueExact();
+            spend(s, source, new Balance.Cost(fee, wood, iron, food));
+            PlayerState.Job job = newJob(PlayerState.Job.TRANSFER, source.id, new Balance.Cost(fee, wood, iron, food),
+                    op.now(), op.now().plusSeconds(hops * b.rules().transferSecondsPerRoute()));
+            job.targetLandId = target.id;
+            s.jobs.add(job);
         });
     }
 
     // --- helpers -------------------------------------------------------------------------
 
+    /** Everything a command needs, read under the locks of one transaction. */
+    private record Op(PlayerStateStore.Locked ctx, PlayerState state, Balance balance, Instant now) {
+    }
+
     private interface Mutation {
-        void apply(PlayerStateStore.Locked ctx, PlayerState s);
+        void apply(Op op);
     }
 
-    private MeResponse mutate(long userId, Consumer<PlayerState> m) {
-        return mutateWithContext(userId, (ctx, s) -> m.accept(s));
-    }
-
-    private MeResponse mutateWithContext(long userId, Mutation m) {
+    private MeResponse mutate(long userId, Mutation m) {
+        // Lock order: balance row (shared) first, then the player row.
+        Balance b = balances.current();
         PlayerStateStore.Locked ctx = store.lockAndLoad(userId);
         if (ctx == null) {
             throw new ApiException(HttpStatus.NOT_FOUND, "PLAYER_NOT_FOUND", "No player state exists for this account.");
         }
         PlayerState s = ctx.state();
-        Production.settle(s, balances.current(), world.multipliers(), clock.instant());
-        m.apply(ctx, s);
+        Instant now = clock.instant();
+        Production.settle(s, b, world.multipliers(), now);
+        m.apply(new Op(ctx, s, b, now));
+        Production.settle(s, b, world.multipliers(), now);
         store.save(userId, s);
-        return toMe(ctx, s);
+        return toMe(ctx, s, b, now);
+    }
+
+    private static void requireJobCapacity(PlayerState s) {
+        if (s.jobs.size() >= MAX_PENDING_JOBS) {
+            throw ApiException.conflict("JOB_LIMIT_REACHED", "Too many pending jobs; wait for some to finish.");
+        }
+    }
+
+    private static PlayerState.Job newJob(String kind, String landId, Balance.Cost cost, Instant start, Instant finish) {
+        PlayerState.Job j = new PlayerState.Job();
+        j.id = UUID.randomUUID().toString();
+        j.kind = kind;
+        j.landId = landId;
+        j.wood = cost.wood();
+        j.iron = cost.iron();
+        j.food = cost.food();
+        j.moneyCost = cost.money();
+        j.startedAt = start;
+        j.finishesAt = finish;
+        j.status = PlayerState.Job.PENDING;
+        return j;
+    }
+
+    /** Shortest hop count between two cities over the static route graph, or -1 if unreachable. */
+    int hops(String from, String to) {
+        if (from.equals(to)) {
+            return 0;
+        }
+        Map<String, List<String>> adj = adjacency();
+        Map<String, Integer> dist = new HashMap<>();
+        Deque<String> queue = new ArrayDeque<>();
+        dist.put(from, 0);
+        queue.add(from);
+        while (!queue.isEmpty()) {
+            String c = queue.poll();
+            int d = dist.get(c);
+            for (String n : adj.getOrDefault(c, List.of())) {
+                if (dist.putIfAbsent(n, d + 1) == null) {
+                    if (n.equals(to)) {
+                        return d + 1;
+                    }
+                    queue.add(n);
+                }
+            }
+        }
+        return -1;
+    }
+
+    private Map<String, List<String>> adjacency() {
+        Map<String, List<String>> adj = adjacency;
+        if (adj == null) {
+            Map<String, List<String>> m = new HashMap<>();
+            for (WorldService.RouteDto r : world.world().routes()) {
+                m.computeIfAbsent(r.from(), k -> new ArrayList<>()).add(r.to());
+                m.computeIfAbsent(r.to(), k -> new ArrayList<>()).add(r.from());
+            }
+            adj = Collections.unmodifiableMap(m);
+            adjacency = adj;
+        }
+        return adj;
     }
 
     private WorldService.CityDto friendlyCity(String countryId, String cityId) {
@@ -277,8 +398,7 @@ public class EconomyService {
         return land;
     }
 
-    private MeResponse toMe(PlayerStateStore.Locked ctx, PlayerState s) {
-        Balance b = balances.current();
+    private MeResponse toMe(PlayerStateStore.Locked ctx, PlayerState s, Balance b, Instant now) {
         List<MeResponse.LandDto> lands = new ArrayList<>();
         for (PlayerState.Land l : s.lands) {
             Production.Rates r = Production.rates(l, b, world.multipliers().getOrDefault(l.cityId, 1.0));
@@ -289,10 +409,15 @@ public class EconomyService {
         }
         List<MeResponse.LeaderDto> leaders = s.leaders.stream().map(l -> new MeResponse.LeaderDto(l.id, l.name, l.nameZh,
                 l.rarity, l.level, l.attack, l.speed, l.leadership, l.attackGrowth, l.speedGrowth, l.leadershipGrowth)).toList();
-        Instant now = clock.instant();
         String available = s.recruitAvailableAt != null && s.recruitAvailableAt.isAfter(now) ? s.recruitAvailableAt.toString() : null;
+        List<MeResponse.JobDto> jobs = s.jobs.stream()
+                .sorted(Comparator.comparing((PlayerState.Job j) -> j.finishesAt))
+                .map(j -> new MeResponse.JobDto(j.id, j.kind, j.landId, j.targetLandId, j.type, j.slot, j.targetLevel,
+                        j.tier, j.count, j.wood, j.iron, j.food, j.moneyCost, j.startedAt.toString(),
+                        j.finishesAt.toString(), j.status))
+                .toList();
         return new MeResponse(new MeResponse.PlayerDto(String.valueOf(ctx.userId()), ctx.username(), ctx.countryId(),
-                floor(s.money), s.level, s.kills), lands, leaders, available);
+                floor(s.money), s.level, s.kills), lands, leaders, available, jobs);
     }
 
     private static long floor(double v) {
