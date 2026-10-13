@@ -110,7 +110,7 @@ class WorldApiTest extends IntegrationTestBase {
                 assertThat(c.get("playerCount").asLong()).isPositive();
             }
         }
-        assertThat(world.at("/population/human").asLong()).isEqualTo(total);
+        assertThat(total).isEqualTo(world.at("/population/human").asLong() + world.at("/population/ai").asLong());
     }
 
     @Test

@@ -158,12 +158,14 @@ public class WorldService {
             }
         }
         List<CountryDto> countryDtos = new ArrayList<>();
-        long humans = 0;
+        long humans = jdbc.queryForObject("SELECT count(*) FROM player_state p JOIN game_user u ON u.id=p.user_id WHERE NOT u.is_bot",
+                Long.class);
         for (CountryRow c : countries) {
             int pc = players.getOrDefault(c.id(), 0);
-            humans += pc;
             countryDtos.add(new CountryDto(c.id(), c.name(), c.nameZh(), c.color(), cityCounts.getOrDefault(c.id(), 0), pc));
         }
-        return new WorldDto(season, countryDtos, cities, routes, new PopulationDto(humans, 0));
+        long bots = jdbc.queryForObject("SELECT count(*) FROM player_state p JOIN game_user u ON u.id=p.user_id WHERE u.is_bot",
+                Long.class);
+        return new WorldDto(season, countryDtos, cities, routes, new PopulationDto(humans, bots));
     }
 }

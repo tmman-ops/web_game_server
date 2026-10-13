@@ -77,6 +77,15 @@ public class CityArmyService {
         return armies;
     }
 
+    /** Public movement metadata only; troop composition, food and leader statistics are omitted by AI snapshots. */
+    public List<CityArmy> publicMovements() {
+        Instant now = clock.instant();
+        return jdbc.query("SELECT state::text FROM army WHERE state->>'arrivesAt' IS NOT NULL ORDER BY id",
+                (rs, i) -> read(rs.getString(1))).stream()
+                .filter(a -> a.arrivesAt != null && now.isBefore(a.arrivesAt))
+                .toList();
+    }
+
     @Transactional
     public List<CityArmy> form(long userId, Formation f) {
         Balance b = balances.current(); // Lock order: balance, player, army.

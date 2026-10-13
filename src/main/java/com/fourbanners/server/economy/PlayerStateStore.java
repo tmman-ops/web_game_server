@@ -41,6 +41,15 @@ public class PlayerStateStore {
         return read(jdbc.queryForObject("SELECT state::text FROM player_state WHERE user_id = ?", String.class, userId));
     }
 
+    /** Read-only detached aggregate with player metadata; no row lock is taken. */
+    public Locked loadDetached(long userId) {
+        List<Locked> rows = jdbc.query(
+                "SELECT p.user_id, u.username, p.country_id, p.state::text FROM player_state p "
+                        + "JOIN game_user u ON u.id = p.user_id WHERE p.user_id = ?",
+                (rs, i) -> new Locked(rs.getLong(1), rs.getString(2), rs.getString(3), read(rs.getString(4))), userId);
+        return rows.isEmpty() ? null : rows.get(0);
+    }
+
     public void save(long userId, PlayerState state) {
         jdbc.update("UPDATE player_state SET state = ?::jsonb, updated_at = now() WHERE user_id = ?", write(state), userId);
     }

@@ -2,6 +2,7 @@ package com.fourbanners.server.auth;
 
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 import java.util.regex.Pattern;
 
 import org.springframework.dao.DuplicateKeyException;
@@ -50,11 +51,22 @@ public class AuthService {
     /** Creates the account and its player (country, home city, starter land) atomically. */
     public GamePrincipal register(String username, String password, String chosenCountry) {
         validate(username, password);
-        String hash = encoder.encode(password);
+        return createPlayer(username, encoder.encode(password), chosenCountry, false);
+    }
+
+    /** Creates a non-login bot account. The random credential is discarded and cannot be recovered. */
+    public GamePrincipal registerBot(String username) {
+        if (username == null || !USERNAME.matcher(username).matches()) {
+            throw ApiException.badRequest("INVALID_USERNAME", "Bot username must be 3-24 ASCII letters, digits or underscores.");
+        }
+        return createPlayer(username, encoder.encode(UUID.randomUUID() + "-" + UUID.randomUUID()), null, true);
+    }
+
+    private GamePrincipal createPlayer(String username, String hash, String chosenCountry, boolean bot) {
         try {
             return tx.execute(status -> {
-                Long id = jdbc.queryForObject("INSERT INTO game_user (username, password_hash) VALUES (?, ?) RETURNING id",
-                        Long.class, username, hash);
+                Long id = jdbc.queryForObject("INSERT INTO game_user (username, password_hash, is_bot) VALUES (?, ?, ?) RETURNING id",
+                        Long.class, username, hash, bot);
                 // Serialize country assignment so concurrent registrations balance correctly.
                 jdbc.queryForList("SELECT id FROM country ORDER BY sort_order FOR UPDATE", String.class);
                 Map<String, Object> pick = jdbc.queryForMap(
@@ -91,12 +103,16 @@ public class AuthService {
             throw invalid();
         }
         List<Map<String, Object>> rows = jdbc.queryForList(
-                "SELECT id, username, password_hash FROM game_user WHERE lower(username) = lower(?)", username);
+                "SELECT id, username, password_hash, is_bot FROM game_user WHERE lower(username) = lower(?)", username);
         if (rows.isEmpty()) {
             encoder.matches(password, dummyHash);
             throw invalid();
         }
         Map<String, Object> row = rows.get(0);
+        if (Boolean.TRUE.equals(row.get("is_bot"))) {
+            encoder.matches(password, (String) row.get("password_hash"));
+            throw invalid();
+        }
         if (!encoder.matches(password, (String) row.get("password_hash"))) {
             throw invalid();
         }

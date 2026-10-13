@@ -83,6 +83,19 @@ public class EconomyService {
         });
     }
 
+    /** Projects settlement onto a detached aggregate without locking or saving gameplay state. */
+    public MeResponse project(long userId) {
+        Balance b = balances.current();
+        PlayerStateStore.Locked ctx = store.loadDetached(userId);
+        if (ctx == null) {
+            throw new ApiException(HttpStatus.NOT_FOUND, "PLAYER_NOT_FOUND", "No player state exists for this account.");
+        }
+        PlayerState detached = ctx.state();
+        Instant now = clock.instant();
+        Production.settle(detached, b, world.multipliers(), now);
+        return toMe(ctx, detached, b, now);
+    }
+
     @Transactional
     public MeResponse establishLand(long userId, String cityId) {
         return mutate(userId, op -> {

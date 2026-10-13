@@ -39,6 +39,33 @@ Flyway applies versioned schema migrations on startup. The world is seeded once 
 
 Use the in-game **Administration** page to publish validated numeric balance changes without restarting. Promote an existing account explicitly in `four_banners`: `UPDATE game_user SET is_admin = TRUE WHERE lower(username) = lower('your_game_username');`, then reload/sign in again. No account is an admin by default. Publication is revision-checked, audited, and settles elapsed production at old rates before switching. Existing paid jobs and marches keep their deadlines. Money is player-wide; wood, iron, food, and caps are per land.
 
+### Disabled-by-default AI pilot
+
+The server contains a bounded deterministic pilot for exactly ten independently persisted bots. It never creates accounts at startup and has no scheduler, inference provider, or paid-model integration. An authenticated admin must explicitly `POST /api/admin/ai/initialize` once. The idempotent operation creates `FourBannersAI01` through `FourBannersAI10` with discarded random credentials and decision times staggered by three minutes across each 30-minute cycle; it fails closed if partial bot data already exists.
+
+An admin can explicitly `POST /api/admin/ai/run-due` with `{ "execute": false }` to persist due JSON snapshots and deterministic plans without gameplay mutation. `{ "execute": true }` executes an ordered plan of at most ten actions through the same `EconomyService` validations used by players. Supported actions are `RECRUIT`, `BUILD`, and `TRAIN`. The deterministic planner recruits when appropriate, queues several independently affordable buildings/upgrades, and trains only when the snapshot already has the required completed barracks; queued jobs keep their normal completion times. It never treats a building queued earlier in the same plan as completed.
+
+Each action and its durable `SUCCEEDED` outcome commit atomically. Actions run in order. The first validation rejection is recorded as `FAILED`, already committed actions remain, and later actions become `SKIPPED`; the decision is `PARTIAL` or `FAILED`. Reserving the unique bot/due-time decision before execution prevents a repeated due call from replaying spending. `run-due` resumes any durable `RUNNING` decision from its first persisted `PENDING` outcome before reserving another plan, and row locking serializes concurrent executors. A dry run stores all outcomes as `PENDING`. Existing V4 single-action JSON remains unchanged and readable. Example stored plan:
+
+```json
+{
+  "reason": "Execute independent economy actions in order.",
+  "actions": [
+    {"kind": "RECRUIT", "reason": "Recruit the first leader.", "arguments": {"cityId": "c001"}},
+    {"kind": "BUILD", "reason": "Queue an affordable INFANTRY_BARRACKS on an empty slot.",
+     "arguments": {"landId": "…", "slot": 1, "type": "INFANTRY_BARRACKS"}}
+  ],
+  "outcomes": [
+    {"index": 0, "status": "SUCCEEDED", "code": null, "message": null},
+    {"index": 1, "status": "SUCCEEDED", "code": null, "message": null}
+  ]
+}
+```
+
+Snapshots project due production and jobs without saving them, and contain that bot's private economy, reserve troops, leaders and formed armies plus the public world and current public army movement metadata; they never query another player's private state. Decision deadlines, snapshots, plans, and outcomes are durable in PostgreSQL. There is no combat strategy, hostile movement, group-order, or LLM planner.
+
+Paid gameplay inference remains unsupported and disabled. Do not add a provider or scheduled runner until there is a transactionally enforced shared daily ledger capped at $1 across all ten bots, price reservation before each call, idempotent call keys, durable reconciliation, and sleep-until-reset behavior when the remaining balance cannot admit a call.
+
 An optional `GAME_BALANCE_PATH` file remains a startup override. Only a changed file replaces persisted admin settings. Start from the current `src/main/resources/balance-default.json`, including its `rules` object; older custom files must be updated. Defaults include 2× production, level-10 producer buildings, 60 seconds × destination building level, 2 seconds per trained soldier, and paid timed transfers.
 
 ## Verify against PostgreSQL
@@ -57,4 +84,4 @@ On Windows use `.\mvnw.cmd -B -ntp verify`. Optional overrides are `TEST_DB_URL`
 
 Implemented: registration with country choice, login/logout, public world/catalogue, private economy, concurrent timed 4×4 building upgrades, paid timed supplies, recruitment/cooldowns, queued training, live admin balance publication, persisted army formations/positions, friendly travel, and persistent sessions. Spring Security protects mutations with CSRF tokens and hashes passwords with PBKDF2. Public authentication has bounded in-memory rate limiting; do not regard that as complete abuse protection.
 
-**Still pending:** authoritative live battles, hostile travel/conquest, groups, game-controlled AI, progression, season results, password recovery, and production operations/load testing. The UI's combat sandbox is browser-only and never mutates real troops or awards kills. See the UI's `docs/data-and-flows.md` for actual schema and sequence diagrams. Start with trusted testers and unique test passwords. Do not expose PostgreSQL, commit credentials, or deploy this as a finished public war game.
+**Still pending:** authoritative live battles, hostile travel/conquest, groups/orders, metered AI inference and automatic AI scheduling, progression, season results, password recovery, and production operations/load testing. The UI's combat sandbox is browser-only and never mutates real troops or awards kills. See the UI's `docs/data-and-flows.md` for actual schema and sequence diagrams. Start with trusted testers and unique test passwords. Do not expose PostgreSQL, commit credentials, or deploy this as a finished public war game.

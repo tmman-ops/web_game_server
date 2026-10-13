@@ -3,16 +3,25 @@ package com.fourbanners.server;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import java.time.Duration;
+import java.time.Instant;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 
 import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fourbanners.server.support.ApiClient;
 import com.fourbanners.server.support.IntegrationTestBase;
+import com.fourbanners.server.world.CityArmy;
+import com.fourbanners.server.world.CityArmyService;
 
 class CityArmyApiTest extends IntegrationTestBase {
+    @Autowired CityArmyService armies;
+    @Autowired ObjectMapper mapper;
+
     @Test
     void chosenCountryAndStableNeutralDeployment() {
         ApiClient c = client();
@@ -111,5 +120,36 @@ class CityArmyApiTest extends IntegrationTestBase {
         assertThat(field.at("/armies/0/y")).isEqualTo(gate.get("y"));
         assertThat(c.post("/api/armies/" + army + "/position", Map.of("x", 2, "y", 3)).status()).isEqualTo(200);
         assertThat(c.get("/api/armies").body().at("/0/cityId").asText()).isEqualTo(destination);
+    }
+
+    @Test
+    void publicMovementsExcludeArmiesAtOrPastTheirArrivalDeadline() throws Exception {
+        ApiClient c = player("moveDue");
+        JsonNode me = c.get("/api/me").body();
+        long userId = me.at("/player/id").asLong();
+        String cityId = me.at("/lands/0/cityId").asText();
+        Instant now = clock.instant();
+        CityArmy arrived = movingArmy(userId, cityId, now);
+        CityArmy moving = movingArmy(userId, cityId, now.plusSeconds(1));
+        jdbc.update("INSERT INTO army(id,user_id,leader_id,city_id,state) VALUES (?::uuid,?,?,?,?::jsonb)",
+                arrived.id, userId, arrived.leaderId, cityId, mapper.writeValueAsString(arrived));
+        jdbc.update("INSERT INTO army(id,user_id,leader_id,city_id,state) VALUES (?::uuid,?,?,?,?::jsonb)",
+                moving.id, userId, moving.leaderId, cityId, mapper.writeValueAsString(moving));
+
+        assertThat(armies.publicMovements()).extracting(a -> a.id).containsExactly(moving.id);
+        clock.advance(Duration.ofSeconds(1));
+        assertThat(armies.publicMovements()).isEmpty();
+    }
+
+    private static CityArmy movingArmy(long userId, String cityId, Instant arrivesAt) {
+        CityArmy army = new CityArmy();
+        army.id = UUID.randomUUID().toString();
+        army.ownerId = Long.toString(userId);
+        army.leaderId = UUID.randomUUID().toString();
+        army.cityId = cityId;
+        army.destinationCityId = cityId;
+        army.departsAt = arrivesAt.minusSeconds(1);
+        army.arrivesAt = arrivesAt;
+        return army;
     }
 }
