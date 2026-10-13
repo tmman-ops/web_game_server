@@ -22,6 +22,9 @@ public class EconomyController {
     public record TrainRequest(String type, Integer tier, Integer count) {
     }
 
+    public record InventRequest(String type, Integer tier) {
+    }
+
     public record TransferRequest(String targetLandId, Integer wood, Integer iron, Integer food) {
     }
 
@@ -58,6 +61,13 @@ public class EconomyController {
                      @RequestBody(required = false) TrainRequest body) {
         TrainRequest t = require(body);
         return economy.train(p.userId(), landId, t.type(), t.tier(), t.count());
+    }
+
+    @PostMapping("/api/lands/{landId}/invent")
+    MeResponse invent(@AuthenticationPrincipal GamePrincipal p, @PathVariable String landId,
+                      @RequestBody(required = false) InventRequest body) {
+        InventRequest r = require(body);
+        return economy.invent(p.userId(), landId, r.type(), r.tier());
     }
 
     @PostMapping("/api/lands/{landId}/transfer")

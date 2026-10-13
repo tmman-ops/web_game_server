@@ -208,6 +208,9 @@ class RestartPersistenceTest {
                 .schemas(schema).defaultSchema(schema).target("1").load().migrate();
         ObjectNode legacy = (ObjectNode) defaults();
         legacy.remove("rules");
+        // A V1-era balance predates land defaults and inventions as well.
+        legacy.remove("landDefaults");
+        legacy.remove("invention");
         legacy.put("landCost", 777);
         execute("INSERT INTO game_user (username, password_hash) VALUES ('old_timer', 'x')");
         try (Connection conn = TestDb.connect();
@@ -222,7 +225,10 @@ class RestartPersistenceTest {
             assertThat(catalog.get("landCost").asLong()).as("stored values kept, not bundled defaults").isEqualTo(777);
             assertThat(catalog.get("revision").asLong()).isEqualTo(2);
             assertThat(catalog.at("/rules/resourceMaxLevel").asInt()).isEqualTo(10);
+            assertThat(catalog.at("/rules/militaryMaxLevel").asInt()).isEqualTo(10);
         }
+        assertThat(query("SELECT (balance -> 'landDefaults' ->> 'wood') FROM balance_state WHERE id = 1")).isEqualTo("500");
+        assertThat(query("SELECT jsonb_array_length(balance -> 'invention' -> 'tiers')::text FROM balance_state WHERE id = 1")).isEqualTo("4");
         assertThat(query("SELECT is_admin::text FROM game_user WHERE username = 'old_timer'")).isEqualTo("false");
     }
 

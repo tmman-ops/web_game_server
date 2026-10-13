@@ -15,41 +15,55 @@
     "WAREHOUSE":         { "baseProductionPerHour": 0,  "cost": { "money": 200, "wood": 120, "iron": 60,  "food": 0 } },
     "INFANTRY_BARRACKS": { "baseProductionPerHour": 0,  "cost": { "money": 400, "wood": 200, "iron": 100, "food": 100 } },
     "CAVALRY_BARRACKS":  { "baseProductionPerHour": 0,  "cost": { "money": 600, "wood": 250, "iron": 200, "food": 150 } },
-    "ARCHERY_RANGE":     { "baseProductionPerHour": 0,  "cost": { "money": 500, "wood": 300, "iron": 120, "food": 100 } }
+    "ARCHERY_RANGE":     { "baseProductionPerHour": 0,  "cost": { "money": 500, "wood": 300, "iron": 120, "food": 100 } },
+    "TECHNOLOGY":        { "baseProductionPerHour": 0,  "cost": { "money": 350, "wood": 150, "iron": 100, "food": 80 } }
   },
   "units": {
     "INFANTRY": { "tiers": [
       { "money": 0, "wood": 3,  "iron": 2,  "food": 5 },
-      { "money": 0, "wood": 6,  "iron": 5,  "food": 9 },
-      { "money": 0, "wood": 10, "iron": 10, "food": 15 },
-      { "money": 0, "wood": 16, "iron": 18, "food": 24 }
+      { "money": 0, "wood": 12, "iron": 10, "food": 18 },
+      { "money": 0, "wood": 20, "iron": 20, "food": 30 },
+      { "money": 0, "wood": 64, "iron": 72, "food": 96 }
     ] },
     "CAVALRY": { "tiers": [
       { "money": 0, "wood": 4,  "iron": 4,  "food": 8 },
-      { "money": 0, "wood": 8,  "iron": 9,  "food": 14 },
-      { "money": 0, "wood": 13, "iron": 16, "food": 22 },
-      { "money": 0, "wood": 20, "iron": 26, "food": 34 }
+      { "money": 0, "wood": 16, "iron": 18, "food": 28 },
+      { "money": 0, "wood": 26, "iron": 32, "food": 44 },
+      { "money": 0, "wood": 80, "iron": 104, "food": 136 }
     ] },
     "ARCHER": { "tiers": [
       { "money": 0, "wood": 6,  "iron": 1,  "food": 4 },
-      { "money": 0, "wood": 11, "iron": 3,  "food": 8 },
-      { "money": 0, "wood": 18, "iron": 7,  "food": 13 },
-      { "money": 0, "wood": 28, "iron": 12, "food": 20 }
+      { "money": 0, "wood": 22, "iron": 6,  "food": 16 },
+      { "money": 0, "wood": 36, "iron": 14, "food": 26 },
+      { "money": 0, "wood": 112, "iron": 48, "food": 80 }
     ] }
   },
   "starter": {
     "money": 3000,
-    "wood": 600,
-    "iron": 600,
-    "food": 600,
+    "wood": 0,
+    "iron": 0,
+    "food": 0,
     "buildings": [
-      { "slot": 0,  "type": "WAREHOUSE",  "level": 1 },
-      { "slot": 5,  "type": "LUMBERYARD", "level": 1 },
-      { "slot": 6,  "type": "IRON_MINE",  "level": 1 },
-      { "slot": 9,  "type": "FARM",       "level": 1 },
-      { "slot": 10, "type": "MARKET",     "level": 1 }
+      { "slot": 0,  "type": "WAREHOUSE", "level": 1 },
+      { "slot": 10, "type": "MARKET",    "level": 1 }
     ]
   },
+  "landDefaults": {
+    "wood": 500,
+    "iron": 500,
+    "food": 500,
+    "buildings": [
+      { "slot": 5, "type": "LUMBERYARD", "level": 1 },
+      { "slot": 6, "type": "IRON_MINE",  "level": 1 },
+      { "slot": 9, "type": "FARM",       "level": 1 }
+    ]
+  },
+  "invention": { "tiers": [
+    { "cost": { "money": 0,    "wood": 0,    "iron": 0,   "food": 0 },    "seconds": 0 },
+    { "cost": { "money": 500,  "wood": 300,  "iron": 300, "food": 200 },  "seconds": 300 },
+    { "cost": { "money": 1500, "wood": 800,  "iron": 800, "food": 500 },  "seconds": 900 },
+    { "cost": { "money": 4000, "wood": 2000, "iron": 2000, "food": 1200 }, "seconds": 2400 }
+  ] },
   "rarityWeights": { "S": 2, "A": 8, "B": 15, "C": 25, "D": 25, "E": 25 },
   "leaderProfiles": {
     "S": { "statMin": 70, "statMax": 85, "growthMin": 3.0, "growthMax": 4.0 },
@@ -62,9 +76,11 @@
   "rules": {
     "productionMultiplier": 2,
     "resourceMaxLevel": 10,
+    "militaryMaxLevel": 10,
     "otherMaxLevel": 4,
     "buildingSecondsPerLevel": 60,
     "trainingSecondsPerSoldier": 2,
+    "trainingTimeFactorByTier": [1, 2, 2, 4],
     "transferSecondsPerRoute": 60,
     "transferMoneyPerResource": 0.1,
     "travelSecondsPerRoute": { "INFANTRY": 120, "CAVALRY": 60, "ARCHER": 120 }

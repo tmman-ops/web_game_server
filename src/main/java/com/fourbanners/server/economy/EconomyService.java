@@ -66,10 +66,10 @@ public class EconomyService {
         s.money = st.money() + b.dailyMoney(1);
         s.lastDailyDate = LocalDate.ofInstant(now, ZoneOffset.UTC);
         s.settledAt = now;
-        PlayerState.Land land = newLand(homeCityId, now);
-        land.wood = st.wood();
-        land.iron = st.iron();
-        land.food = st.food();
+        PlayerState.Land land = newLand(b, homeCityId, now);
+        land.wood += st.wood();
+        land.iron += st.iron();
+        land.food += st.food();
         for (Balance.StarterBuilding sb : st.buildings()) {
             land.buildings.add(new PlayerState.Building(sb.slot(), sb.type(), sb.level()));
         }
@@ -111,7 +111,7 @@ public class EconomyService {
                 }
             }
             spend(s, null, new Balance.Cost(b.landCost(), 0, 0, 0));
-            s.lands.add(newLand(city.id(), op.now()));
+            s.lands.add(newLand(b, city.id(), op.now()));
         });
     }
 
@@ -127,7 +127,7 @@ public class EconomyService {
             PlayerState s = op.state();
             PlayerState.Land land = ownLand(s, landId);
             if (slot == null || slot < 0 || slot >= Balance.SLOTS) {
-                throw ApiException.badRequest("INVALID_SLOT", "Slot must be an integer from 0 to 15.");
+                throw ApiException.badRequest("INVALID_SLOT", "Slot must be an integer from 0 to " + (Balance.SLOTS - 1) + ".");
             }
             BuildingType type = BuildingType.parse(typeName);
             if (type == null) {
@@ -186,7 +186,10 @@ public class EconomyService {
 
     /**
      * Queues a training batch. Batches of the same troop type on the same land run one after
-     * another; each takes {@code rules.trainingSecondsPerSoldier x count}.
+     * another. Barracks level only sets training speed: each batch takes
+     * {@code trainingSecondsPerSoldier x count x tier factor / barracks level}. Tiers 2 and above
+     * must be invented at the land's technology building first; tiers 3 and above additionally
+     * require a maximum-level barracks.
      */
     @Transactional
     public MeResponse train(long userId, String landId, String typeName, Integer tier, Integer count) {
@@ -199,7 +202,7 @@ public class EconomyService {
                 throw ApiException.badRequest("INVALID_UNIT_TYPE", "Unknown unit type.");
             }
             if (tier == null || tier < 1 || tier > Balance.TIERS) {
-                throw ApiException.badRequest("INVALID_TIER", "Tier must be an integer from 1 to 4.");
+                throw ApiException.badRequest("INVALID_TIER", "Tier must be an integer from 1 to " + Balance.TIERS + ".");
             }
             if (count == null || count < 1 || count > 1000) {
                 throw ApiException.badRequest("INVALID_COUNT", "Count must be an integer from 1 to 1000.");
@@ -213,8 +216,14 @@ public class EconomyService {
             if (barracks == 0) {
                 throw ApiException.conflict("BARRACKS_REQUIRED", "This land needs a " + type.building() + " to train " + type + ".");
             }
-            if (barracks < tier) {
-                throw ApiException.conflict("TIER_LOCKED", "Tier " + tier + " requires a " + type.building() + " of level " + tier + ".");
+            int eliteTier = Math.min(3, Balance.TIERS);
+            if (tier >= eliteTier && barracks < b.rules().militaryMaxLevel()) {
+                throw ApiException.conflict("BARRACKS_MAX_LEVEL_REQUIRED",
+                        "Tier " + tier + " requires a " + type.building() + " of level " + b.rules().militaryMaxLevel() + ".");
+            }
+            if (!land.hasInvented(type.name(), tier)) {
+                throw ApiException.conflict("INVENTION_REQUIRED",
+                        "Tier " + tier + " " + type + " must be invented at the technology building before it can be trained.");
             }
             requireJobCapacity(s);
             Balance.Cost cost = b.unitCost(type, tier).times(count);
@@ -226,11 +235,59 @@ public class EconomyService {
                     start = j.finishesAt;
                 }
             }
-            PlayerState.Job job = newJob(PlayerState.Job.TRAIN, land.id, cost, start,
-                    start.plusSeconds(b.rules().trainingSecondsPerSoldier() * count));
+            long seconds = b.rules().trainingSecondsPerSoldier() * count * b.trainingTimeFactor(tier);
+            seconds = (seconds + barracks - 1) / barracks;
+            PlayerState.Job job = newJob(PlayerState.Job.TRAIN, land.id, cost, start, start.plusSeconds(seconds));
             job.type = type.name();
             job.tier = tier;
             job.count = count;
+            s.jobs.add(job);
+        });
+    }
+
+    /**
+     * Queues the invention of one soldier tier (tiers 2 and above). Requires a technology building
+     * on the land; one invention per type and tier may run at a time. Duration is the balance's
+     * invention seconds for the tier divided by the technology building's level.
+     */
+    @Transactional
+    public MeResponse invent(long userId, String landId, String typeName, Integer tier) {
+        return mutate(userId, op -> {
+            Balance b = op.balance();
+            PlayerState s = op.state();
+            PlayerState.Land land = ownLand(s, landId);
+            UnitType type = UnitType.parse(typeName);
+            if (type == null) {
+                throw ApiException.badRequest("INVALID_UNIT_TYPE", "Unknown unit type.");
+            }
+            if (tier == null || tier < 2 || tier > Balance.TIERS) {
+                throw ApiException.badRequest("INVALID_TIER", "Tier must be an integer from 2 to " + Balance.TIERS + ".");
+            }
+            if (land.hasInvented(type.name(), tier)) {
+                throw ApiException.conflict("ALREADY_INVENTED", "Tier " + tier + " " + type + " is already invented on this land.");
+            }
+            int technology = 0;
+            for (PlayerState.Building bl : land.buildings) {
+                if (bl.type.equals(BuildingType.TECHNOLOGY.name())) {
+                    technology = Math.max(technology, bl.level);
+                }
+            }
+            if (technology == 0) {
+                throw ApiException.conflict("TECHNOLOGY_REQUIRED", "This land needs a TECHNOLOGY building to invent soldier tiers.");
+            }
+            for (PlayerState.Job j : s.jobs) {
+                if (PlayerState.Job.INVENT.equals(j.kind) && land.id.equals(j.landId)
+                        && type.name().equals(j.type) && tier.equals(j.tier)) {
+                    throw ApiException.conflict("INVENTION_IN_PROGRESS", "This invention is already in progress.");
+                }
+            }
+            requireJobCapacity(s);
+            Balance.InventionTier def = b.invention().tier(tier);
+            spend(s, land, def.cost());
+            long seconds = (def.seconds() + technology - 1) / technology;
+            PlayerState.Job job = newJob(PlayerState.Job.INVENT, land.id, def.cost(), op.now(), op.now().plusSeconds(seconds));
+            job.type = type.name();
+            job.tier = tier;
             s.jobs.add(job);
         });
     }
@@ -403,11 +460,19 @@ public class EconomyService {
         return ApiException.conflict("INSUFFICIENT_RESOURCES", "Not enough money or land resources for this action.");
     }
 
-    private static PlayerState.Land newLand(String cityId, Instant now) {
+    /** A fresh land: the balance's default stockpiles and buildings for every founded land. */
+    private static PlayerState.Land newLand(Balance b, String cityId, Instant now) {
         PlayerState.Land land = new PlayerState.Land();
         land.id = UUID.randomUUID().toString();
         land.cityId = cityId;
         land.createdAt = now;
+        Balance.LandDefaults def = b.landDefaults();
+        land.wood = def.wood();
+        land.iron = def.iron();
+        land.food = def.food();
+        for (Balance.StarterBuilding sb : def.buildings()) {
+            land.buildings.add(new PlayerState.Building(sb.slot(), sb.type(), sb.level()));
+        }
         return land;
     }
 
@@ -418,7 +483,8 @@ public class EconomyService {
             lands.add(new MeResponse.LandDto(l.id, l.cityId, floor(l.wood), floor(l.iron), floor(l.food),
                     Production.capacity(l, b), new MeResponse.RatesDto(r.wood(), r.iron(), r.food(), r.money()),
                     l.buildings.stream().map(x -> new MeResponse.BuildingDto(x.slot, x.type, x.level)).toList(),
-                    l.soldiers.stream().map(x -> new MeResponse.SoldierDto(x.type, x.tier, x.count)).toList()));
+                    l.soldiers.stream().map(x -> new MeResponse.SoldierDto(x.type, x.tier, x.count)).toList(),
+                    List.copyOf(l.invented)));
         }
         List<MeResponse.LeaderDto> leaders = s.leaders.stream().map(l -> new MeResponse.LeaderDto(l.id, l.name, l.nameZh,
                 l.rarity, l.level, l.attack, l.speed, l.leadership, l.attackGrowth, l.speedGrowth, l.leadershipGrowth)).toList();

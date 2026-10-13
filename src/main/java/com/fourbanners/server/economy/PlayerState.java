@@ -3,6 +3,7 @@ package com.fourbanners.server.economy;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.List;
 
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
@@ -43,6 +44,20 @@ public class PlayerState {
         public Instant createdAt;
         public List<Building> buildings = new ArrayList<>();
         public List<SoldierStack> soldiers = new ArrayList<>();
+        /** Invented soldier tiers as {@code TYPE:tier} strings; tier 1 is always known. */
+        public List<String> invented = new ArrayList<>();
+
+        public boolean hasInvented(String type, int tier) {
+            return tier <= 1 || invented.contains(type + ":" + tier);
+        }
+
+        public void invent(String type, int tier) {
+            String key = type + ":" + tier;
+            if (!invented.contains(key)) {
+                invented.add(key);
+                invented.sort(Comparator.naturalOrder());
+            }
+        }
 
         public Building buildingAt(int slot) {
             for (Building b : buildings) {
@@ -103,11 +118,12 @@ public class PlayerState {
         public String recruitedInCityId;
     }
 
-    /** A timed BUILD, TRAIN or TRANSFER whose cost was charged when it was queued. */
+    /** A timed BUILD, TRAIN, INVENT or TRANSFER whose cost was charged when it was queued. */
     @JsonIgnoreProperties(ignoreUnknown = true)
     public static class Job {
         public static final String BUILD = "BUILD";
         public static final String TRAIN = "TRAIN";
+        public static final String INVENT = "INVENT";
         public static final String TRANSFER = "TRANSFER";
         public static final String PENDING = "PENDING";
         public static final String WAITING_STORAGE = "WAITING_STORAGE";
@@ -117,7 +133,7 @@ public class PlayerState {
         public String landId;
         /** TRANSFER destination; null otherwise. */
         public String targetLandId;
-        /** Building type (BUILD) or unit type (TRAIN); null for TRANSFER. */
+        /** Building type (BUILD) or unit type (TRAIN/INVENT); null for TRANSFER. */
         public String type;
         public Integer slot;
         public Integer targetLevel;

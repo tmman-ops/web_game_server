@@ -152,6 +152,13 @@ public final class Production {
                 }
                 s.jobs.remove(job);
             }
+            case PlayerState.Job.INVENT -> {
+                PlayerState.Land land = land(s, job.landId);
+                if (land != null && job.type != null && job.tier != null) {
+                    land.invent(job.type, job.tier);
+                }
+                s.jobs.remove(job);
+            }
             case PlayerState.Job.TRANSFER -> {
                 if (!tryDeliver(s, job, balance)) {
                     job.status = PlayerState.Job.WAITING_STORAGE;

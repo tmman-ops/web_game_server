@@ -11,12 +11,12 @@ import java.util.Random;
 import java.util.Set;
 
 /**
- * Generates the reference world: 200 cities on a 1600x1000 canvas, four countries in the corners
- * with four multiplier-1 starting cities each, and 100/80/20 cities at multiplier 1/1.5/3.
+ * Generates the reference world: 100 cities on a 1600x1000 canvas, four countries in the corners
+ * with four multiplier-1 starting cities each, and 50/40/10 cities at multiplier 1/1.5/3.
  *
  * <p>Fairness: one quadrant is generated randomly and mirrored into the other three, so every
- * country sees an identical arrangement of productive cities. The five 300% cities of each
- * quadrant sit near the map centre, far from the starting corner. Routes are a Euclidean minimum
+ * country sees the same geometry, ten 150% cities and two or three 300% cities. High-value cities
+ * sit near the map centre, far from the starting corner. Routes are a Euclidean minimum
  * spanning tree (guaranteeing connectivity) plus short non-crossing extra links.
  */
 public final class WorldGenerator {
@@ -55,7 +55,7 @@ public final class WorldGenerator {
             {"hold", "寨"}, {"vale", "谷"}, {"ridge", "嶺"}, {"port", "津"}, {"wood", "林"},
             {"crest", "峰"}, {"bridge", "橋"}};
 
-    private static final int PER_QUADRANT = 50;
+    private static final int PER_QUADRANT = 25;
     private static final int MIN_DIST = 52;
     private static final double EXTRA_ROUTE_MAX = 118;
     private static final int MAX_DEGREE = 5;
@@ -81,19 +81,19 @@ public final class WorldGenerator {
         List<int[]> pts = new ArrayList<>();
         // Starting cluster near the corner, high-value cluster near the map centre.
         if (!sample(rnd, pts, 4, 50, 230, 50, 200)) return null;
-        if (!sample(rnd, pts, 5, 560, 770, 320, 475)) return null;
-        if (!sample(rnd, pts, PER_QUADRANT - 9, 40, 775, 40, 475)) return null;
+        if (!sample(rnd, pts, 3, 560, 770, 320, 475)) return null;
+        if (!sample(rnd, pts, PER_QUADRANT - 7, 40, 775, 40, 475)) return null;
 
         List<P> quad = new ArrayList<>();
         for (int i = 0; i < 4; i++) quad.add(new P(pts.get(i)[0], pts.get(i)[1], 1.0, true));
-        for (int i = 4; i < 9; i++) quad.add(new P(pts.get(i)[0], pts.get(i)[1], 3.0, false));
-        List<int[]> others = new ArrayList<>(pts.subList(9, pts.size()));
+        for (int i = 4; i < 7; i++) quad.add(new P(pts.get(i)[0], pts.get(i)[1], 3.0, false));
+        List<int[]> others = new ArrayList<>(pts.subList(7, pts.size()));
         others.sort(Comparator.comparingDouble(p -> Math.hypot(p[0], p[1])));
-        // The 8 cities closest to the corner stay basic; 20 of the remaining 33 become 150%.
+        // Keep four nearby cities basic, then choose ten productive cities per quadrant.
         List<Integer> outer = new ArrayList<>();
-        for (int i = 8; i < others.size(); i++) outer.add(i);
+        for (int i = 4; i < others.size(); i++) outer.add(i);
         Collections.shuffle(outer, rnd);
-        Set<Integer> boosted = new HashSet<>(outer.subList(0, 20));
+        Set<Integer> boosted = new HashSet<>(outer.subList(0, 10));
         for (int i = 0; i < others.size(); i++) {
             quad.add(new P(others.get(i)[0], others.get(i)[1], boosted.contains(i) ? 1.5 : 1.0, false));
         }
@@ -115,9 +115,12 @@ public final class WorldGenerator {
                 int x = flipX ? WIDTH - p.x() : p.x();
                 int y = flipY ? HEIGHT - p.y() : p.y();
                 String[] name = names.get(n);
-                int soldiers = p.initial() ? 0 : neutralSoldiers(rnd, p.mult());
+                // Ten prime cities cannot divide evenly among four corners: opposite corners
+                // get three and the other pair two, keeping the original 50/40/10 ratio.
+                double mult = p == quad.get(6) && (q == 1 || q == 2) ? 1.0 : p.mult();
+                int soldiers = p.initial() ? 0 : neutralSoldiers(rnd, mult);
                 cities.add(new City(String.format("city-%03d", n + 1), name[0], name[1], x, y,
-                        p.initial() ? COUNTRIES.get(q).id() : null, p.mult(), p.initial(), soldiers));
+                        p.initial() ? COUNTRIES.get(q).id() : null, mult, p.initial(), soldiers));
                 n++;
             }
         }

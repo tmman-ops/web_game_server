@@ -19,7 +19,7 @@ public record MeResponse(PlayerDto player, List<LandDto> lands, List<LeaderDto> 
     }
 
     public record LandDto(String id, String cityId, long wood, long iron, long food, long capacity, RatesDto production,
-                          List<BuildingDto> buildings, List<SoldierDto> soldiers) {
+                          List<BuildingDto> buildings, List<SoldierDto> soldiers, List<String> invented) {
     }
 
     public record LeaderDto(String id, String name, String nameZh, String rarity, int level, int attack, int speed,

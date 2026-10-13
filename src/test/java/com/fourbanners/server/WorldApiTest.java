@@ -23,7 +23,7 @@ class WorldApiTest extends IntegrationTestBase {
     void seededWorldMatchesReferenceScenarioAndIsConnected() {
         JsonNode world = client().get("/api/world").body();
         JsonNode cities = world.get("cities");
-        assertThat(cities.size()).isEqualTo(200);
+        assertThat(cities.size()).isEqualTo(100);
         assertThat(world.get("countries").size()).isEqualTo(4);
         assertThat(world.at("/season/status").asText()).isEqualTo("ECONOMY_ALPHA");
         assertThat(world.at("/population/ai").asLong()).isZero();
@@ -53,9 +53,11 @@ class WorldApiTest extends IntegrationTestBase {
                 high.add(c);
             }
         }
-        assertThat(ids).hasSize(200);
-        assertThat(names).hasSize(200);
-        assertThat(byMultiplier).containsEntry(1.0, 100).containsEntry(1.5, 80).containsEntry(3.0, 20);
+        assertThat(ids).hasSize(100);
+        assertThat(names).hasSize(100);
+        assertThat(byMultiplier).containsEntry(1.0, 50).containsEntry(1.5, 40).containsEntry(3.0, 10);
+        assertThat(byMultiplier).hasSize(3);
+        assertThat(initial).hasSize(16);
         assertThat(initialByCountry).hasSize(4).allSatisfy((k, v) -> assertThat(v).isEqualTo(4));
         for (JsonNode country : world.get("countries")) {
             assertThat(country.get("cityCount").asInt()).isEqualTo(4);
@@ -91,7 +93,7 @@ class WorldApiTest extends IntegrationTestBase {
                 }
             }
         }
-        assertThat(seen).hasSize(200);
+        assertThat(seen).hasSize(100);
     }
 
     @Test
@@ -134,13 +136,42 @@ class WorldApiTest extends IntegrationTestBase {
     @Test
     void catalogListsAllBuildingsAndUnitTiers() {
         JsonNode cat = client().get("/api/catalog").body();
-        assertThat(cat.get("buildings").size()).isEqualTo(8);
+        assertThat(cat.get("buildings").size()).isEqualTo(9);
         assertThat(cat.get("units").size()).isEqualTo(12);
+        Set<String> military = Set.of("INFANTRY_BARRACKS", "CAVALRY_BARRACKS", "ARCHERY_RANGE");
+        Set<String> types = new HashSet<>();
         for (JsonNode b : cat.get("buildings")) {
-            // Production buildings (with a resource) reach level 10; warehouse and barracks stop at 4.
-            assertThat(b.get("maxLevel").asInt()).isEqualTo(b.get("resource").isNull() ? 4 : 10);
+            String type = b.get("type").asText();
+            types.add(type);
+            // Production buildings and barracks reach level 10; warehouse and technology stop at 4.
+            boolean ten = !b.get("resource").isNull() || military.contains(type);
+            assertThat(b.get("maxLevel").asInt()).as(type).isEqualTo(ten ? 10 : 4);
             assertThat(b.get("cost").has("money")).isTrue();
         }
+        assertThat(types).contains("TECHNOLOGY", "WAREHOUSE", "INFANTRY_BARRACKS");
+        // Bundled infantry costs: tiers 2 and 3 double the old values, tier 4 quadruples them.
+        long[][] infantry = {{3, 2, 5}, {12, 10, 18}, {20, 20, 30}, {64, 72, 96}};
+        for (JsonNode u : cat.get("units")) {
+            if (u.get("type").asText().equals("INFANTRY")) {
+                long[] expected = infantry[u.get("tier").asInt() - 1];
+                assertThat(u.at("/cost/wood").asLong()).isEqualTo(expected[0]);
+                assertThat(u.at("/cost/iron").asLong()).isEqualTo(expected[1]);
+                assertThat(u.at("/cost/food").asLong()).isEqualTo(expected[2]);
+                assertThat(u.get("building").asText()).isEqualTo("INFANTRY_BARRACKS");
+            }
+        }
+        // Soldier-tier research configuration is public: four tiers with a cost and a duration.
+        JsonNode tiers = cat.at("/invention/tiers");
+        assertThat(tiers.isArray()).as("%s", cat).isTrue();
+        assertThat(tiers.size()).isEqualTo(4);
+        for (JsonNode t : tiers) {
+            assertThat(t.get("cost").has("money")).isTrue();
+            assertThat(t.get("seconds").asLong()).isNotNegative();
+        }
+        assertThat(tiers.at("/1/seconds").asLong()).isPositive();
+        assertThat(tiers.at("/1/cost/money").asLong()).isPositive();
+        assertThat(cat.at("/rules/militaryMaxLevel").asInt()).isEqualTo(10);
+        assertThat(cat.at("/rules/trainingTimeFactorByTier").toString()).isEqualTo("[1,2,2,4]");
         assertThat(cat.get("maxLands").asInt()).isEqualTo(15);
         assertThat(cat.get("maxLeaders").asInt()).isEqualTo(20);
         assertThat(cat.get("recruitCooldownSeconds").asLong()).isPositive();

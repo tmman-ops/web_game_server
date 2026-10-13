@@ -311,9 +311,62 @@ public class BalanceService {
             if (legacy) {
                 ((ObjectNode) node).set("rules", STRICT.valueToTree(Balance.Rules.legacy()));
             }
+            if (node instanceof ObjectNode o) {
+                upgradeMissing(o);
+            }
             return new Stored(STRICT.treeToValue(node, Balance.class), legacy);
         } catch (IOException e) {
             throw new IllegalStateException("Persisted balance is unreadable", e);
+        }
+    }
+
+    /**
+     * Balances stored before land defaults, inventions and the newer rules fields existed get the
+     * bundled defaults for exactly those fields, so an old database keeps playing across an upgrade.
+     */
+    private static void upgradeMissing(ObjectNode o) {
+        Balance defaults = bundled();
+        if (!o.has("landDefaults")) {
+            o.set("landDefaults", STRICT.valueToTree(defaults.landDefaults()));
+            // The old starter included the resource buildings and stockpiles. They now belong
+            // to every land; do not grant them twice on registration.
+            if (o.get("starter") instanceof ObjectNode starter) {
+                starter.put("wood", 0).put("iron", 0).put("food", 0);
+                var buildings = STRICT.createArrayNode();
+                for (JsonNode building : starter.path("buildings")) {
+                    String type = building.path("type").asText();
+                    if (!List.of("LUMBERYARD", "IRON_MINE", "FARM").contains(type)) {
+                        buildings.add(building);
+                    }
+                }
+                starter.set("buildings", buildings);
+            }
+        }
+        if (!o.has("invention")) {
+            o.set("invention", STRICT.valueToTree(defaults.invention()));
+            for (JsonNode unit : o.path("units")) {
+                JsonNode tiers = unit.path("tiers");
+                for (int tier = 2; tier <= Balance.TIERS; tier++) {
+                    if (tiers.path(tier - 1) instanceof ObjectNode cost) {
+                        int factor = tier == 4 ? 4 : 2;
+                        for (String resource : List.of("money", "wood", "iron", "food")) {
+                            cost.put(resource, cost.path(resource).asLong() * factor);
+                        }
+                    }
+                }
+            }
+        }
+        if (o.get("buildings") instanceof ObjectNode buildings && !buildings.has("TECHNOLOGY")) {
+            buildings.set("TECHNOLOGY", STRICT.valueToTree(defaults.buildings().get("TECHNOLOGY")));
+        }
+        if (o.get("rules") instanceof ObjectNode r) {
+            Balance.Rules dr = defaults.rules();
+            if (!r.has("militaryMaxLevel")) {
+                r.put("militaryMaxLevel", dr.militaryMaxLevel());
+            }
+            if (!r.has("trainingTimeFactorByTier")) {
+                r.set("trainingTimeFactorByTier", STRICT.valueToTree(dr.trainingTimeFactorByTier()));
+            }
         }
     }
 

@@ -26,10 +26,12 @@ public record Balance(
         Map<String, BuildingDef> buildings,
         Map<String, UnitDef> units,
         Starter starter,
+        LandDefaults landDefaults,
+        InventionDef invention,
         Map<String, Double> rarityWeights,
         Map<String, LeaderProfile> leaderProfiles,
         Rules rules) {
-    public static final int SLOTS = 16;
+    public static final int SLOTS = 20;
     public static final int TIERS = 4;
     public static final List<String> RARITIES = List.of("S", "A", "B", "C", "D", "E");
 
@@ -57,34 +59,52 @@ public record Balance(
     public record Starter(long money, long wood, long iron, long food, List<StarterBuilding> buildings) {
     }
 
+    /** Every new land starts with these stockpiles and buildings, in addition to anything the player builds. */
+    public record LandDefaults(long wood, long iron, long food, List<StarterBuilding> buildings) {
+    }
+
+    /** Inventing one soldier tier: paid up front, completes after {@code seconds / technology level}. */
+    public record InventionTier(Cost cost, long seconds) {
+    }
+
+    public record InventionDef(List<InventionTier> tiers) {
+        public InventionTier tier(int tier) {
+            return tiers.get(tier - 1);
+        }
+    }
+
     public record LeaderProfile(int statMin, int statMax, double growthMin, double growthMax) {
     }
 
     /**
      * Timing, level and multiplier rules. {@code productionMultiplier} scales every building's
      * {@code baseProductionPerHour}; production buildings (those with a resource) cap at
-     * {@code resourceMaxLevel}, all others at {@code otherMaxLevel}.
+     * {@code resourceMaxLevel}, barracks (military buildings) at {@code militaryMaxLevel}, all
+     * others at {@code otherMaxLevel}. Training time is
+     * {@code trainingSecondsPerSoldier x count x trainingTimeFactorByTier[tier-1] / barracks level}.
      */
     public record Rules(
             double productionMultiplier,
             int resourceMaxLevel,
+            int militaryMaxLevel,
             int otherMaxLevel,
             long buildingSecondsPerLevel,
             long trainingSecondsPerSoldier,
+            List<Long> trainingTimeFactorByTier,
             long transferSecondsPerRoute,
             double transferMoneyPerResource,
             Map<String, Integer> travelSecondsPerRoute) {
 
         public static Rules defaults() {
-            return new Rules(2, 10, 4, 60, 2, 60, 0.1, travel());
+            return new Rules(2, 10, 10, 4, 60, 2, List.of(1L, 2L, 2L, 4L), 60, 0.1, travel());
         }
 
         /**
-         * Rules implied by a balance stored before rules existed: single production rate and level 4
-         * everywhere. Used only to settle elapsed time before upgrading to {@link #defaults()}.
+         * Rules implied by a balance stored before rules existed: single production rate.
+         * Used only to settle elapsed time before upgrading to {@link #defaults()}.
          */
         public static Rules legacy() {
-            return new Rules(1, 4, 4, 60, 2, 60, 0.1, travel());
+            return new Rules(1, 4, 10, 4, 60, 2, List.of(1L, 2L, 2L, 4L), 60, 0.1, travel());
         }
 
         private static Map<String, Integer> travel() {
@@ -98,12 +118,21 @@ public record Balance(
 
     public Balance withRules(Rules r) {
         return new Balance(landCost, maxLands, maxLeaders, recruitCost, recruitCooldownSeconds, baseCapacity,
-                warehouseCapacityPerLevel, dailyMoneyByLevel, buildings, units, starter, rarityWeights, leaderProfiles, r);
+                warehouseCapacityPerLevel, dailyMoneyByLevel, buildings, units, starter, landDefaults, invention,
+                rarityWeights, leaderProfiles, r);
     }
 
-    /** Maximum level: production buildings use {@code rules.resourceMaxLevel}, others {@code rules.otherMaxLevel}. */
+    /** Maximum level: production buildings use {@code rules.resourceMaxLevel}, barracks {@code rules.militaryMaxLevel}, others {@code rules.otherMaxLevel}. */
     public int maxLevel(BuildingType type) {
-        return type.resource() != null ? rules.resourceMaxLevel() : rules.otherMaxLevel();
+        if (type.resource() != null) {
+            return rules.resourceMaxLevel();
+        }
+        return type.military() ? rules.militaryMaxLevel() : rules.otherMaxLevel();
+    }
+
+    /** Training-time multiplier for a tier (tier 1 is the baseline). */
+    public long trainingTimeFactor(int tier) {
+        return rules.trainingTimeFactorByTier().get(tier - 1);
     }
 
     /** Displayed/effective per-level hourly production including the production multiplier. */
@@ -130,9 +159,17 @@ public record Balance(
         require(Double.isFinite(rules.productionMultiplier()) && rules.productionMultiplier() >= 0
                 && rules.productionMultiplier() <= MAX_MULTIPLIER, "rules.productionMultiplier must be a finite value within 0.." + MAX_MULTIPLIER);
         range("rules.resourceMaxLevel", rules.resourceMaxLevel(), 1, MAX_LEVEL_LIMIT);
+        range("rules.militaryMaxLevel", rules.militaryMaxLevel(), 10, 10);
         range("rules.otherMaxLevel", rules.otherMaxLevel(), 1, MAX_LEVEL_LIMIT);
         range("rules.buildingSecondsPerLevel", rules.buildingSecondsPerLevel(), 0, 30L * 24 * 3600);
         range("rules.trainingSecondsPerSoldier", rules.trainingSecondsPerSoldier(), 0, 24L * 3600);
+        require(rules.trainingTimeFactorByTier() != null && rules.trainingTimeFactorByTier().size() == TIERS,
+                "rules.trainingTimeFactorByTier must contain exactly " + TIERS + " entries");
+        for (int i = 0; i < TIERS; i++) {
+            Long f = rules.trainingTimeFactorByTier().get(i);
+            require(f != null, "rules.trainingTimeFactorByTier[" + i + "] is null");
+            range("rules.trainingTimeFactorByTier[" + i + "]", f, 0, 1000);
+        }
         range("rules.transferSecondsPerRoute", rules.transferSecondsPerRoute(), 0, 7L * 24 * 3600);
         require(Double.isFinite(rules.transferMoneyPerResource()) && rules.transferMoneyPerResource() >= 0
                 && rules.transferMoneyPerResource() <= MAX_FEE_RATE, "rules.transferMoneyPerResource must be a finite value within 0.." + MAX_FEE_RATE);
@@ -186,15 +223,27 @@ public record Balance(
         amount("starter.wood", starter.wood());
         amount("starter.iron", starter.iron());
         amount("starter.food", starter.food());
-        require(starter.buildings() != null && starter.buildings().size() <= SLOTS, "starter.buildings invalid");
-        Set<Integer> slots = new HashSet<>();
-        for (StarterBuilding b : starter.buildings()) {
-            require(b != null, "starter.buildings contains null");
-            range("starter.buildings.slot", b.slot(), 0, SLOTS - 1);
-            require(slots.add(b.slot()), "starter.buildings slot " + b.slot() + " used twice");
-            BuildingType type = BuildingType.parse(b.type());
-            require(type != null, "starter.buildings type " + b.type() + " unknown");
-            range("starter.buildings.level", b.level(), 1, maxLevel(type));
+        checkNamedBuildings("starter", starter.buildings());
+
+        require(landDefaults != null, "landDefaults missing");
+        amount("landDefaults.wood", landDefaults.wood());
+        amount("landDefaults.iron", landDefaults.iron());
+        amount("landDefaults.food", landDefaults.food());
+        checkNamedBuildings("landDefaults", landDefaults.buildings());
+        Set<Integer> defaultSlots = new HashSet<>();
+        for (StarterBuilding building : landDefaults.buildings()) defaultSlots.add(building.slot());
+        for (StarterBuilding building : starter.buildings()) {
+            require(!defaultSlots.contains(building.slot()), "starter and landDefaults share slot " + building.slot());
+        }
+
+        require(invention != null, "invention missing");
+        require(invention.tiers() != null && invention.tiers().size() == TIERS,
+                "invention.tiers must contain exactly " + TIERS + " entries");
+        for (int i = 0; i < TIERS; i++) {
+            InventionTier t = invention.tiers().get(i);
+            require(t != null, "invention.tiers[" + i + "] is null");
+            cost("invention.tiers[" + i + "].cost", t.cost());
+            range("invention.tiers[" + i + "].seconds", t.seconds(), 0, 30L * 24 * 3600);
         }
 
         require(rarityWeights != null && rarityWeights.keySet().equals(Set.copyOf(RARITIES)),
@@ -236,6 +285,20 @@ public record Balance(
         amount(name + ".wood", c.wood());
         amount(name + ".iron", c.iron());
         amount(name + ".food", c.food());
+    }
+
+    /** Validates a named list of starting buildings (unique slots within the land's grid). */
+    private void checkNamedBuildings(String prefix, List<StarterBuilding> list) {
+        require(list != null && list.size() <= SLOTS, prefix + ".buildings invalid");
+        Set<Integer> slots = new HashSet<>();
+        for (StarterBuilding b : list) {
+            require(b != null, prefix + ".buildings contains null");
+            range(prefix + ".buildings.slot", b.slot(), 0, SLOTS - 1);
+            require(slots.add(b.slot()), prefix + ".buildings slot " + b.slot() + " used twice");
+            BuildingType type = BuildingType.parse(b.type());
+            require(type != null, prefix + ".buildings type " + b.type() + " unknown");
+            range(prefix + ".buildings.level", b.level(), 1, maxLevel(type));
+        }
     }
 
     private static void amount(String name, long v) {

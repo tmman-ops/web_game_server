@@ -27,6 +27,9 @@ import com.fourbanners.server.economy.UnitType;
 /** Idle city formations. Live hostile marches/conquest are deliberately not simulated here. */
 @Service
 public class CityArmyService {
+    static final int GRID_SIZE = 20;
+    static final int GRID_LAST = GRID_SIZE - 1;
+    static final int GRID_CENTER = GRID_SIZE / 2;
     public record Gate(String id, String label, int x, int y) { }
     public record Battlefield(String cityId, int size, String mode, List<Gate> gates, List<CityArmy> armies) { }
     public record Formation(String landId, String leaderId, String type, List<CityArmy.Slot> slots,
@@ -67,7 +70,7 @@ public class CityArmyService {
             arrive(a, now);
             if (a.cityId.equals(cityId) && a.destinationCityId == null) armies.add(a);
         }
-        return new Battlefield(cityId, 25, "PEACE", gates(city), armies);
+        return new Battlefield(cityId, GRID_SIZE, "PEACE", gates(city), armies);
     }
 
     public List<CityArmy> own(long userId) {
@@ -229,8 +232,8 @@ public class CityArmyService {
     }
 
     private void position(Integer x, Integer y) {
-        if (x == null || y == null || x < 0 || x > 24 || y < 0 || y > 24) {
-            throw ApiException.badRequest("INVALID_POSITION", "Choose coordinates from 0 to 24.");
+        if (x == null || y == null || x < 0 || x > GRID_LAST || y < 0 || y > GRID_LAST) {
+            throw ApiException.badRequest("INVALID_POSITION", "Choose coordinates from 0 to " + GRID_LAST + ".");
         }
     }
 
@@ -263,12 +266,15 @@ public class CityArmyService {
             if (other == null) continue;
             WorldService.CityDto next = requireCity(other);
             double dx = next.x() - city.x(), dy = next.y() - city.y();
-            double scale = 12 / Math.max(Math.abs(dx), Math.abs(dy));
-            int x = (int) Math.round(12 + dx * scale), y = (int) Math.round(12 + dy * scale);
+            double scale = (GRID_SIZE - 1) / 2.0 / Math.max(Math.abs(dx), Math.abs(dy));
+            int x = (int) Math.round((GRID_SIZE - 1) / 2.0 + dx * scale);
+            int y = (int) Math.round((GRID_SIZE - 1) / 2.0 + dy * scale);
             // Reserve unique perimeter cells for routes sharing a direction.
-            while (!occupied.add(y * 25 + x)) {
-                if (y == 0 && x < 24) x++; else if (x == 24 && y < 24) y++;
-                else if (y == 24 && x > 0) x--; else y--;
+            while (!occupied.add(y * GRID_SIZE + x)) {
+                if (y == 0 && x < GRID_LAST) x++;
+                else if (x == GRID_LAST && y < GRID_LAST) y++;
+                else if (y == GRID_LAST && x > 0) x--;
+                else y--;
             }
             result.add(new Gate(other, next.name(), x, y));
         }
@@ -277,7 +283,8 @@ public class CityArmyService {
 
     private List<CityArmy> generate(WorldService.CityDto city) {
         Random random = new Random(city.id().hashCode() * 31L + city.neutralSoldiers());
-        HashSet<Integer> positions = new HashSet<>(); positions.add(12 * 25 + 12);
+        HashSet<Integer> positions = new HashSet<>();
+        positions.add(GRID_CENTER * GRID_SIZE + GRID_CENTER);
         List<CityArmy> result = new ArrayList<>();
         int remaining = city.neutralSoldiers();
         String[] types = {"INFANTRY", "CAVALRY", "ARCHER"};
@@ -290,8 +297,10 @@ public class CityArmyService {
             int count = i == 9 ? remaining : Math.max(1, city.neutralSoldiers() * weight / 15);
             remaining -= count;
             int position;
-            do { position = (3 + random.nextInt(19)) * 25 + 3 + random.nextInt(19); } while (!positions.add(position));
-            a.x = position % 25; a.y = position / 25;
+            do {
+                position = (2 + random.nextInt(GRID_SIZE - 4)) * GRID_SIZE + 2 + random.nextInt(GRID_SIZE - 4);
+            } while (!positions.add(position));
+            a.x = position % GRID_SIZE; a.y = position / GRID_SIZE;
             a.attack = a.speed = 50 + (weight - 1) * 15;
             a.leadership = Math.max(50, (count + 19) / 20); a.food = count * 20L;
             a.slots.add(new CityArmy.Slot(i < 6 ? 1 : i < 9 ? 3 : 4, count));

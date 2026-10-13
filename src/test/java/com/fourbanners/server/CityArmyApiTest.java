@@ -40,7 +40,7 @@ class CityArmyApiTest extends IntegrationTestBase {
         }
         String path = "/api/cities/" + city.get("id").asText() + "/battlefield";
         JsonNode field = c.get(path).body();
-        assertThat(field.get("size").asInt()).isEqualTo(25);
+        assertThat(field.get("size").asInt()).isEqualTo(20);
         assertThat(field.get("armies")).hasSize(10);
         int normal = 0, elite = 0, command = 0, soldiers = 0;
         HashSet<String> positions = new HashSet<>();
@@ -81,7 +81,7 @@ class CityArmyApiTest extends IntegrationTestBase {
         assertThat(c.post("/api/armies", formation).code()).isEqualTo("LEADER_BUSY");
         ApiClient other = player("outsider");
         assertThat(other.post("/api/armies/" + army + "/position", Map.of("x", 4, "y", 9)).status()).isEqualTo(404);
-        assertThat(c.post("/api/armies/" + army + "/position", Map.of("x", 25, "y", 9)).code()).isEqualTo("INVALID_POSITION");
+        assertThat(c.post("/api/armies/" + army + "/position", Map.of("x", 20, "y", 9)).code()).isEqualTo("INVALID_POSITION");
         assertThat(c.post("/api/armies/" + army + "/position", Map.of("x", 4, "y", 9)).status()).isEqualTo(200);
         clock.advance(Duration.ofMillis(1499));
         assertThat(c.post("/api/armies/" + army + "/disband", Map.of("landId", land)).code()).isEqualTo("ARMY_MOVING");

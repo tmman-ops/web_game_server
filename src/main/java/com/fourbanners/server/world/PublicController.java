@@ -28,7 +28,7 @@ public class PublicController {
 
     public record Catalog(List<BuildingCatalog> buildings, List<UnitCatalog> units, long recruitCost,
                           long recruitCooldownSeconds, long landCost, int maxLands, int maxLeaders, long baseCapacity,
-                          long warehouseCapacityPerLevel, Balance.Rules rules, long revision) {
+                          long warehouseCapacityPerLevel, Balance.Rules rules, long revision, Balance.InventionDef invention) {
     }
 
     private final WorldService world;
@@ -73,6 +73,6 @@ public class PublicController {
             }
         }
         return new Catalog(buildings, units, b.recruitCost(), b.recruitCooldownSeconds(), b.landCost(), b.maxLands(),
-                b.maxLeaders(), b.baseCapacity(), b.warehouseCapacityPerLevel(), b.rules(), snap.revision());
+                b.maxLeaders(), b.baseCapacity(), b.warehouseCapacityPerLevel(), b.rules(), snap.revision(), b.invention());
     }
 }

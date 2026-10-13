@@ -19,6 +19,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.DecimalNode;
 import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -106,7 +107,13 @@ class AdminApiTest extends IntegrationTestBase {
         JsonNode env = current();
         assertThat(env.at("/balance/rules/productionMultiplier").asDouble()).isEqualTo(2);
         assertThat(env.at("/balance/rules/resourceMaxLevel").asInt()).isEqualTo(10);
+        assertThat(env.at("/balance/rules/militaryMaxLevel").asInt()).isEqualTo(10);
         assertThat(env.at("/balance/rules/otherMaxLevel").asInt()).isEqualTo(4);
+        assertThat(env.at("/balance/rules/trainingTimeFactorByTier").toString()).isEqualTo("[1,2,2,4]");
+        assertThat(env.at("/balance/landDefaults/wood").asLong()).isEqualTo(500);
+        assertThat(env.at("/balance/landDefaults/buildings").size()).isEqualTo(3);
+        assertThat(env.at("/balance/starter/wood").asLong()).isZero();
+        assertThat(env.at("/balance/invention/tiers").size()).isEqualTo(4);
         assertThat(env.at("/balance/rules/buildingSecondsPerLevel").asLong()).isEqualTo(60);
         assertThat(env.at("/balance/rules/trainingSecondsPerSoldier").asLong()).isEqualTo(2);
         assertThat(env.at("/balance/rules/transferSecondsPerRoute").asLong()).isEqualTo(60);
@@ -128,7 +135,7 @@ class AdminApiTest extends IntegrationTestBase {
         JsonNode job = queued.at("/jobs/0");
         Instant t1 = clock.instant();
         long wood1 = queued.at("/lands/0/wood").asLong();
-        assertThat(wood1).isEqualTo(600 + 120 - 240);
+        assertThat(wood1).isEqualTo(500 + 120 - 240);
 
         clock.advance(Duration.ofSeconds(60));
         long before = current().get("revision").asLong();
@@ -160,7 +167,14 @@ class AdminApiTest extends IntegrationTestBase {
         clock.advance(Duration.ofHours(1));
         JsonNode m2 = p.get("/api/me").body();
         assertThat(m2.get("jobs").size()).isZero();
-        assertThat(m2.at("/lands/0/buildings/0/level").asInt()).isEqualTo(2);
+        int warehouseLevel = 0;
+        for (JsonNode bl : m2.at("/lands/0/buildings")) {
+            if (bl.get("slot").asInt() == 0) {
+                assertThat(bl.get("type").asText()).isEqualTo("WAREHOUSE");
+                warehouseLevel = bl.get("level").asInt();
+            }
+        }
+        assertThat(warehouseLevel).isEqualTo(2);
         assertThat(m2.at("/lands/0/wood").asLong()).isEqualTo(wood1 + 2 + 240);
         assertThat(m2.at("/lands/0/production/wood").asDouble()).isEqualTo(240);
 
@@ -236,7 +250,16 @@ class AdminApiTest extends IntegrationTestBase {
                 b -> ((ObjectNode) b.at("/rules/travelSecondsPerRoute")).put("DRAGON", 5),
                 b -> ((ObjectNode) b.at("/buildings/LUMBERYARD")).put("baseProductionPerHour", -1),
                 b -> ((ObjectNode) b.at("/buildings/LUMBERYARD/cost")).remove("food"),
-                b -> ((ObjectNode) b.at("/starter/buildings/1")).put("level", 11));
+                b -> ((ObjectNode) b.at("/starter/buildings/1")).put("level", 11),
+                b -> ((ObjectNode) b.at("/starter/buildings/0")).put("slot", 20),
+                b -> b.remove("landDefaults"),
+                b -> ((ObjectNode) b.get("landDefaults")).put("wood", -1),
+                b -> ((ObjectNode) b.at("/landDefaults/buildings/0")).put("type", "CASTLE"),
+                b -> b.remove("invention"),
+                b -> ((ArrayNode) b.at("/invention/tiers")).remove(3),
+                b -> ((ObjectNode) b.at("/invention/tiers/1")).put("seconds", -1),
+                b -> ((ObjectNode) b.get("rules")).put("militaryMaxLevel", 0),
+                b -> ((ArrayNode) b.at("/rules/trainingTimeFactorByTier")).remove(3));
         for (int i = 0; i < invalid.size(); i++) {
             ApiClient.Response r = edit(invalid.get(i));
             assertThat(r.status()).as("case %d: %s", i, r.body()).isEqualTo(400);
