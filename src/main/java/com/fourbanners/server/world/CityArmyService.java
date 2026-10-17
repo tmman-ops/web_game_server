@@ -173,6 +173,23 @@ public class CityArmyService {
         });
     }
 
+
+    /** Allow a march to a non-friendly city. Battle resolution is not simulated here. */
+    @Transactional
+    public List<CityArmy> attack(long userId, String id, String targetCity) {
+        Balance b = balances.current();
+        return mutate(userId, id, a -> {
+            if (world.world().routes().stream().noneMatch(r -> (r.from().equals(a.cityId) && r.to().equals(targetCity))
+                    || (r.to().equals(a.cityId) && r.from().equals(targetCity)))) {
+                throw ApiException.badRequest("NO_ROUTE", "Choose a directly connected city.");
+            }
+            a.destinationCityId = targetCity;
+            Gate gate = gates(requireCity(targetCity)).stream().filter(g -> g.id().equals(a.cityId)).findFirst().orElseThrow();
+            a.targetX = gate.x(); a.targetY = gate.y();
+            a.departsAt = clock.instant();
+            a.arrivesAt = a.departsAt.plusSeconds(b.rules().travelSecondsPerRoute().getOrDefault(a.type, 120));
+        });
+    }
     @Transactional
     public List<CityArmy> disband(long userId, String id, String landId) {
         Balance b = balances.current();

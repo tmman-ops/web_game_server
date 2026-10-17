@@ -10,6 +10,7 @@ import org.springframework.context.annotation.Bean;
 
 // No default in-memory user: accounts exist only in the database.
 @SpringBootApplication(exclude = UserDetailsServiceAutoConfiguration.class)
+@org.springframework.scheduling.annotation.EnableScheduling
 @ConfigurationPropertiesScan
 public class GameServerApplication {
 

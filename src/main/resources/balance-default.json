@@ -11,7 +11,7 @@
     "LUMBERYARD":        { "baseProductionPerHour": 60, "cost": { "money": 150, "wood": 60,  "iron": 30,  "food": 30 } },
     "IRON_MINE":         { "baseProductionPerHour": 45, "cost": { "money": 180, "wood": 80,  "iron": 20,  "food": 30 } },
     "FARM":              { "baseProductionPerHour": 60, "cost": { "money": 120, "wood": 60,  "iron": 20,  "food": 0 } },
-    "MARKET":            { "baseProductionPerHour": 40, "cost": { "money": 300, "wood": 100, "iron": 60,  "food": 40 } },
+    "MARKET":            { "baseProductionPerHour": 80, "cost": { "money": 300, "wood": 100, "iron": 60,  "food": 40 } },
     "WAREHOUSE":         { "baseProductionPerHour": 0,  "cost": { "money": 200, "wood": 120, "iron": 60,  "food": 0 } },
     "INFANTRY_BARRACKS": { "baseProductionPerHour": 0,  "cost": { "money": 400, "wood": 200, "iron": 100, "food": 100 } },
     "CAVALRY_BARRACKS":  { "baseProductionPerHour": 0,  "cost": { "money": 600, "wood": 250, "iron": 200, "food": 150 } },

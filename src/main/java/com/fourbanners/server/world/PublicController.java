@@ -75,4 +75,28 @@ public class PublicController {
         return new Catalog(buildings, units, b.recruitCost(), b.recruitCooldownSeconds(), b.landCost(), b.maxLands(),
                 b.maxLeaders(), b.baseCapacity(), b.warehouseCapacityPerLevel(), b.rules(), snap.revision(), b.invention());
     }
+
+    public record PlayerSummary(String username, String countryId, double money, int lands, int level, int kills, boolean bot) {}
+
+    @GetMapping("/api/players")
+    List<PlayerSummary> players() {
+        return jdbc.query("""
+            SELECT u.username, ps.country_id,
+                   COALESCE((ps.state->>'money')::double precision, 0) as money,
+                   COALESCE(jsonb_array_length(ps.state->'lands'), 0) as lands,
+                   COALESCE((ps.state->>'level')::int, 1) as level,
+                   COALESCE((ps.state->>'kills')::int, 0) as kills,
+                   u.is_bot
+            FROM player_state ps
+            JOIN game_user u ON u.id = ps.user_id
+            ORDER BY u.username
+            """, (rs, i) -> new PlayerSummary(
+                rs.getString("username"),
+                rs.getString("country_id"),
+                rs.getDouble("money"),
+                rs.getInt("lands"),
+                rs.getInt("level"),
+                rs.getInt("kills"),
+                rs.getBoolean("is_bot")));
+    }
 }

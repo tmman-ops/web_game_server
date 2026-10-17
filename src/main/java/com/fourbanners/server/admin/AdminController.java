@@ -1,8 +1,12 @@
 package com.fourbanners.server.admin;
 
 import java.io.IOException;
+import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
+import java.util.Map;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
@@ -36,10 +40,12 @@ public class AdminController {
 
     private final AdminAccess access;
     private final BalanceService balances;
+    private final JdbcTemplate jdbc;
 
-    public AdminController(AdminAccess access, BalanceService balances) {
+    public AdminController(AdminAccess access, BalanceService balances, JdbcTemplate jdbc) {
         this.access = access;
         this.balances = balances;
+        this.jdbc = jdbc;
     }
 
     @GetMapping("/api/admin/balance")
@@ -87,4 +93,62 @@ public class AdminController {
             throw new ApiException(HttpStatus.FORBIDDEN, "FORBIDDEN", "You are not allowed to do that.");
         }
     }
+
+    @GetMapping("/api/admin/ai/status")
+    Map<String, Object> aiStatus() {
+        var bots = jdbc.queryForList("""
+            SELECT u.username, b.next_decision_at, b.created_at
+            FROM ai_bot b JOIN game_user u ON u.id = b.user_id
+            ORDER BY b.next_decision_at
+            """);
+        var recent = jdbc.queryForList("""
+            SELECT u.username, d.due_at, d.decided_at, d.status, 
+                   d.plan->>'reason' as reason,
+                   d.plan->'actions' as actions_json
+            FROM ai_decision d JOIN game_user u ON u.id = d.bot_user_id
+            ORDER BY d.decided_at DESC NULLS LAST LIMIT 10
+            """);
+            // Convert PGobject actions to string for the frontend
+            for (var row : recent) {
+                Object aj = row.get("actions_json");
+                if (aj != null) row.put("actions", aj.toString());
+            }
+        return Map.of("bots", bots, "recentDecisions", recent, "schedulerEnabled", true);
+    }
+
+
+    @GetMapping("/api/admin/players/detail")
+    List<Map<String, Object>> playerDetails(@AuthenticationPrincipal GamePrincipal p) {
+        requireAdmin(p);
+        return jdbc.query("""
+            SELECT u.username, u.is_bot, ps.country_id, ps.state::text as state_json,
+                   (SELECT jsonb_agg(a.state)::text FROM army a WHERE a.user_id = u.id) as armies_json
+            FROM player_state ps
+            JOIN game_user u ON u.id = ps.user_id
+            ORDER BY u.username
+            """, (rs, i) -> {
+                Map<String, Object> m = new java.util.HashMap<>();
+                m.put("username", rs.getString("username"));
+                m.put("bot", rs.getBoolean("is_bot"));
+                m.put("countryId", rs.getString("country_id"));
+                String stateJson = rs.getString("state_json");
+                try {
+                    m.put("state", new com.fasterxml.jackson.databind.ObjectMapper().readValue(stateJson, Map.class));
+                } catch (Exception e) {
+                    m.put("state", Map.of("raw", stateJson));
+                }
+                String armiesJson = rs.getString("armies_json");
+                if (armiesJson != null) {
+                    try {
+                        m.put("armies", new com.fasterxml.jackson.databind.ObjectMapper().readValue(armiesJson, java.util.List.class));
+                    } catch (Exception e) {
+                        m.put("armies", java.util.List.of());
+                    }
+                } else {
+                    m.put("armies", java.util.List.of());
+                }
+                return m;
+            });
+    }
+
 }

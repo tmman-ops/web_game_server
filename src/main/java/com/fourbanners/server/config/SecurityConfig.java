@@ -63,7 +63,7 @@ public class SecurityConfig {
                         .csrfTokenRequestHandler(new CsrfTokenRequestAttributeHandler()))
                 .securityContext(sc -> sc.securityContextRepository(contextRepo))
                 .authorizeHttpRequests(a -> a
-                        .requestMatchers(HttpMethod.GET, "/api/session", "/api/health", "/api/world", "/api/catalog").permitAll()
+                        .requestMatchers(HttpMethod.GET, "/api/session", "/api/health", "/api/world", "/api/catalog", "/api/players").permitAll()
                         .requestMatchers(HttpMethod.POST, "/api/auth/register", "/api/auth/login", "/api/auth/logout").permitAll()
                         .requestMatchers("/api/**").authenticated()
                         .anyRequest().permitAll())
