@@ -29,6 +29,10 @@ public class CityArmyController {
     List<CityArmy> march(@AuthenticationPrincipal GamePrincipal p, @PathVariable String id, @RequestBody Destination body) {
         return armies.march(p.userId(), id, body.cityId());
     }
+    @PostMapping("/api/armies/{id}/attack")
+    List<CityArmy> attack(@AuthenticationPrincipal GamePrincipal p, @PathVariable String id, @RequestBody Destination body) {
+        return armies.attack(p.userId(), id, body.cityId());
+    }
     @PostMapping("/api/armies/{id}/disband")
     List<CityArmy> disband(@AuthenticationPrincipal GamePrincipal p, @PathVariable String id, @RequestBody Disband body) {
         return armies.disband(p.userId(), id, body.landId());
