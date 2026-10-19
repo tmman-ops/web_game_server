@@ -102,8 +102,8 @@ public class AdminController {
     @PostMapping("/api/admin/cities/{cityId}/battle")
     Map<String, Object> triggerBattle(@AuthenticationPrincipal GamePrincipal p, @PathVariable String cityId) {
         requireAdmin(p);
-        armies.resolveBattle(cityId);
-        return Map.of("status", "triggered", "cityId", cityId);
+        var result = armies.resolveBattle(cityId);
+        return Map.of("status", "triggered", "cityId", cityId, "armies", result);
     }
     
     @PostMapping("/api/admin/reassign-army")

@@ -234,7 +234,8 @@ public class CityArmyService {
 
 
     /** Simplified battle resolution using the same counter and damage rules as the UI simulator. */
-    public void resolveBattle(String cityId) {
+    public java.util.List<String> resolveBattle(String cityId) {
+        System.out.println("[resolveBattle] city=" + cityId);
         Instant now = clock.instant();
         List<CityArmy> all = new ArrayList<>();
         for (CityArmy a : jdbc.query("SELECT state::text FROM army WHERE city_id = ? AND state->>'destinationCityId' IS NULL",
@@ -242,16 +243,23 @@ public class CityArmyService {
             arrive(a, now);
             if (a.cityId.equals(cityId) && a.destinationCityId == null) all.add(a);
         }
-        // Include neutral garrison if present
+        // Include or generate neutral garrison
         try {
+            jdbc.update("INSERT INTO city_garrison(city_id, armies) VALUES (?, ?::jsonb) ON CONFLICT DO NOTHING",
+                    cityId, write(generate(requireCity(cityId))));
             String json = jdbc.queryForObject("SELECT armies::text FROM city_garrison WHERE city_id = ?", String.class, cityId);
-            if (json != null) all.addAll(mapper.readValue(json, new com.fasterxml.jackson.core.type.TypeReference<List<CityArmy>>() {}));
-        } catch (Exception ignored) {}
-        if (all.size() < 2) return;
+            if (json != null) {
+                var garrison = mapper.readValue(json, new com.fasterxml.jackson.core.type.TypeReference<List<CityArmy>>() {});
+                all.addAll(garrison);
+            }
+        } catch (Exception e) { System.err.println("garrison load: " + e); }
+        System.out.println("[resolveBattle] total armies=" + all.size() + " countries=" + all.stream().map(a -> a.countryId).distinct().count());
+        if (all.size() < 2) { System.out.println("[resolveBattle] not enough armies"); return java.util.List.of(); }
         // Group by country
         var byCountry = new java.util.HashMap<String, List<CityArmy>>();
         for (CityArmy a : all) byCountry.computeIfAbsent(a.countryId, k -> new ArrayList<>()).add(a);
-        if (byCountry.size() < 2) return;
+        System.out.println("[resolveBattle] countries=" + byCountry.keySet());
+        if (byCountry.size() < 2) { System.out.println("[resolveBattle] not enough countries"); return java.util.List.of(); }
         // Simple pairwise: each army attacks the first opposing army
         long[] attack = {4, 6, 9, 13};
         long[] hp = {20, 28, 38, 50};
@@ -264,19 +272,25 @@ public class CityArmyService {
             var front = def.slots.get(0);
             long dmg = (long) (front.count() * attack[Math.min(front.tier()-1, 3)] * mult);
             long kills = Math.min(front.count(), dmg / Math.max(1, hp[Math.min(front.tier()-1, 3)]));
+            System.out.println("[resolveBattle] " + atk.id + " -> " + def.id + " kills=" + kills);
             if (kills > 0) {
                 def.slots.set(0, new CityArmy.Slot(front.tier(), front.count() - kills));
                 if (def.slots.get(0).count() <= 0) def.slots.remove(0);
             }
         }
-        // Persist survivors, remove empty armies
+        // Persist survivors
+        var garrisonLeft = new ArrayList<CityArmy>();
         for (CityArmy a : all) {
-            if (a.slots.isEmpty()) {
+            if (a.id != null && a.id.startsWith(cityId + "-neutral")) {
+                if (!a.slots.isEmpty()) garrisonLeft.add(a);
+            } else if (a.slots.isEmpty()) {
                 jdbc.update("DELETE FROM army WHERE id = ?", a.id);
             } else {
                 jdbc.update("UPDATE army SET state = ?::jsonb WHERE id = ?", write(a), a.id);
             }
         }
+        jdbc.update("UPDATE city_garrison SET armies = ?::jsonb WHERE city_id = ?", write(garrisonLeft), cityId);
+        return all.stream().map(a -> a.id + ":" + a.countryId + ":" + a.type).toList();
     }
 
     private boolean isCounter(String attacker, String defender) {
