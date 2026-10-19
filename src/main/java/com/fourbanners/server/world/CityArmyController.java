@@ -1,14 +1,18 @@
 package com.fourbanners.server.world;
 
 import java.util.List;
+import java.util.Map;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.web.bind.annotation.*;
+import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
+import com.fourbanners.server.battle.BattleService;
 import com.fourbanners.server.auth.GamePrincipal;
 
 @RestController
 public class CityArmyController {
     private final CityArmyService armies;
-    public CityArmyController(CityArmyService armies) { this.armies = armies; }
+    private final BattleService battles;
+    public CityArmyController(CityArmyService armies, BattleService battles) { this.armies = armies; this.battles = battles; }
     public record Position(Integer x, Integer y) { }
     public record Destination(String cityId) { }
     public record Disband(String landId) { }
@@ -29,6 +33,10 @@ public class CityArmyController {
     List<CityArmy> march(@AuthenticationPrincipal GamePrincipal p, @PathVariable String id, @RequestBody Destination body) {
         return armies.march(p.userId(), id, body.cityId());
     }
+    @GetMapping("/api/cities/{cityId}/battle/stream")
+    SseEmitter stream(@PathVariable String cityId) { return battles.stream(cityId); }
+    @PostMapping("/api/cities/{cityId}/battle")
+    Map<String, String> start(@PathVariable String cityId) { battles.startIfNeeded(cityId); return Map.of("status", "started"); }
     @PostMapping("/api/armies/{id}/attack")
     List<CityArmy> attack(@AuthenticationPrincipal GamePrincipal p, @PathVariable String id, @RequestBody Destination body) {
         return armies.attack(p.userId(), id, body.cityId());
