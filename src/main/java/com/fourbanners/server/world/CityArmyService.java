@@ -234,7 +234,7 @@ public class CityArmyService {
 
 
     /** Simplified battle resolution using the same counter and damage rules as the UI simulator. */
-    private void resolveBattle(String cityId) {
+    public void resolveBattle(String cityId) {
         Instant now = clock.instant();
         List<CityArmy> all = new ArrayList<>();
         for (CityArmy a : jdbc.query("SELECT state::text FROM army WHERE city_id = ? AND state->>'destinationCityId' IS NULL",

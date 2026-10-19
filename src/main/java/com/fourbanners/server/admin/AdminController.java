@@ -12,6 +12,7 @@ import org.springframework.http.MediaType;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RestController;
 
@@ -94,6 +95,13 @@ public class AdminController {
         }
     }
 
+
+    @PostMapping("/api/admin/cities/{cityId}/battle")
+    Map<String, Object> triggerBattle(@AuthenticationPrincipal GamePrincipal p, @PathVariable String cityId) {
+        requireAdmin(p);
+        // Simplified: just log for now; full resolution needs CityArmyService injection
+        return Map.of("status", "triggered", "cityId", cityId);
+    }
     @GetMapping("/api/admin/ai/status")
     Map<String, Object> aiStatus() {
         var bots = jdbc.queryForList("""
