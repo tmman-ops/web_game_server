@@ -232,12 +232,61 @@ public class CityArmyService {
         if (a.arrivesAt != null) throw ApiException.conflict("ARMY_MOVING", "Wait for this army to arrive first.");
     }
 
+
+    /** Simplified battle resolution using the same counter and damage rules as the UI simulator. */
+    private void resolveBattle(String cityId) {
+        Instant now = clock.instant();
+        List<CityArmy> all = new ArrayList<>();
+        for (CityArmy a : jdbc.query("SELECT state::text FROM army WHERE city_id = ? AND state->>'destinationCityId' IS NULL",
+                (rs, i) -> read(rs.getString(1)), cityId)) {
+            arrive(a, now);
+            if (a.cityId.equals(cityId) && a.destinationCityId == null) all.add(a);
+        }
+        if (all.size() < 2) return;
+        // Group by country
+        var byCountry = new java.util.HashMap<String, List<CityArmy>>();
+        for (CityArmy a : all) byCountry.computeIfAbsent(a.countryId, k -> new ArrayList<>()).add(a);
+        if (byCountry.size() < 2) return;
+        // Simple pairwise: each army attacks the first opposing army
+        long[] attack = {4, 6, 9, 13};
+        long[] hp = {20, 28, 38, 50};
+        for (CityArmy atk : all) {
+            CityArmy def = null;
+            for (CityArmy o : all) if (!o.countryId.equals(atk.countryId) && !o.slots.isEmpty()) { def = o; break; }
+            if (def == null || atk.slots.isEmpty()) continue;
+            boolean counter = isCounter(atk.type, def.type);
+            double mult = (atk.attack / 50.0) * (counter ? 1.5 : 1.0);
+            var front = def.slots.get(0);
+            long dmg = (long) (front.count() * attack[Math.min(front.tier()-1, 3)] * mult);
+            long kills = Math.min(front.count(), dmg / Math.max(1, hp[Math.min(front.tier()-1, 3)]));
+            if (kills > 0) {
+                def.slots.set(0, new CityArmy.Slot(front.tier(), front.count() - kills));
+                if (def.slots.get(0).count() <= 0) def.slots.remove(0);
+            }
+        }
+        // Persist survivors, remove empty armies
+        for (CityArmy a : all) {
+            if (a.slots.isEmpty()) {
+                jdbc.update("DELETE FROM army WHERE id = ?", a.id);
+            } else {
+                jdbc.update("UPDATE army SET state = ?::jsonb WHERE id = ?", write(a), a.id);
+            }
+        }
+    }
+
+    private boolean isCounter(String attacker, String defender) {
+        return ("INFANTRY".equals(attacker) && "ARCHER".equals(defender))
+            || ("ARCHER".equals(attacker) && "CAVALRY".equals(defender))
+            || ("CAVALRY".equals(attacker) && "INFANTRY".equals(defender));
+    }
     private void arrive(CityArmy a, Instant now) {
         if (a.arrivesAt == null) return;
         if (!now.isBefore(a.arrivesAt)) {
-            if (a.destinationCityId != null) a.cityId = a.destinationCityId;
+            String dest = a.destinationCityId;
+            if (dest != null) a.cityId = dest;
             a.x = a.targetX; a.y = a.targetY;
             a.arrivesAt = null; a.departsAt = null; a.destinationCityId = null; a.targetX = null; a.targetY = null;
+            if (dest != null) resolveBattle(dest);
         }
         // During local repositioning, the persisted start and target are sufficient for clients to animate.
     }
