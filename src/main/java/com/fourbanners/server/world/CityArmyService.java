@@ -242,6 +242,11 @@ public class CityArmyService {
             arrive(a, now);
             if (a.cityId.equals(cityId) && a.destinationCityId == null) all.add(a);
         }
+        // Include neutral garrison if present
+        try {
+            String json = jdbc.queryForObject("SELECT armies::text FROM city_garrison WHERE city_id = ?", String.class, cityId);
+            if (json != null) all.addAll(mapper.readValue(json, new com.fasterxml.jackson.core.type.TypeReference<List<CityArmy>>() {}));
+        } catch (Exception ignored) {}
         if (all.size() < 2) return;
         // Group by country
         var byCountry = new java.util.HashMap<String, List<CityArmy>>();

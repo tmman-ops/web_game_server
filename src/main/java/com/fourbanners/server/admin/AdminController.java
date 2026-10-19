@@ -21,6 +21,7 @@ import com.fourbanners.server.api.ApiException;
 import com.fourbanners.server.auth.GamePrincipal;
 import com.fourbanners.server.balance.Balance;
 import com.fourbanners.server.balance.BalanceService;
+import com.fourbanners.server.world.CityArmyService;
 
 /**
  * Live balance administration. Authentication (401 for anonymous) and CSRF come from the
@@ -42,11 +43,13 @@ public class AdminController {
     private final AdminAccess access;
     private final BalanceService balances;
     private final JdbcTemplate jdbc;
+    private final CityArmyService armies;
 
-    public AdminController(AdminAccess access, BalanceService balances, JdbcTemplate jdbc) {
+    public AdminController(AdminAccess access, BalanceService balances, JdbcTemplate jdbc, CityArmyService armies) {
         this.access = access;
         this.balances = balances;
         this.jdbc = jdbc;
+        this.armies = armies;
     }
 
     @GetMapping("/api/admin/balance")
@@ -99,7 +102,7 @@ public class AdminController {
     @PostMapping("/api/admin/cities/{cityId}/battle")
     Map<String, Object> triggerBattle(@AuthenticationPrincipal GamePrincipal p, @PathVariable String cityId) {
         requireAdmin(p);
-        // Simplified: just log for now; full resolution needs CityArmyService injection
+        armies.resolveBattle(cityId);
         return Map.of("status", "triggered", "cityId", cityId);
     }
     
