@@ -79,7 +79,7 @@
     "militaryMaxLevel": 10,
     "otherMaxLevel": 4,
     "buildingSecondsPerLevel": 60,
-    "trainingSecondsPerSoldier": 2,
+    "trainingSecondsPerSoldier": 1,
     "trainingTimeFactorByTier": [1, 2, 2, 4],
     "transferSecondsPerRoute": 60,
     "transferMoneyPerResource": 0.1,
