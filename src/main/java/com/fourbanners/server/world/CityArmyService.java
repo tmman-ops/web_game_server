@@ -284,9 +284,9 @@ public class CityArmyService {
             if (a.id != null && a.id.startsWith(cityId + "-neutral")) {
                 if (!a.slots.isEmpty()) garrisonLeft.add(a);
             } else if (a.slots.isEmpty()) {
-                jdbc.update("DELETE FROM army WHERE id = ?", a.id);
+                jdbc.update("DELETE FROM army WHERE id = ?::uuid", a.id);
             } else {
-                jdbc.update("UPDATE army SET state = ?::jsonb WHERE id = ?", write(a), a.id);
+                jdbc.update("UPDATE army SET state = ?::jsonb WHERE id = ?::uuid", write(a), a.id);
             }
         }
         jdbc.update("UPDATE city_garrison SET armies = ?::jsonb WHERE city_id = ?", write(garrisonLeft), cityId);
