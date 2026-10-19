@@ -102,6 +102,17 @@ public class AdminController {
         // Simplified: just log for now; full resolution needs CityArmyService injection
         return Map.of("status", "triggered", "cityId", cityId);
     }
+    
+    @PostMapping("/api/admin/reassign-army")
+    Map<String, Object> reassignArmy(@AuthenticationPrincipal GamePrincipal p, @RequestBody Map<String, Object> body) {
+        requireAdmin(p);
+        String armyId = String.valueOf(body.get("armyId"));
+        String username = String.valueOf(body.get("username"));
+        Long newOwner = jdbc.queryForObject("SELECT id FROM game_user WHERE username = ?", Long.class, username);
+        if (newOwner == null) throw new IllegalArgumentException("User not found");
+        jdbc.update("UPDATE army SET state = jsonb_set(state, '{ownerId}', to_jsonb(?)) WHERE id = ?", String.valueOf(newOwner), armyId);
+        return Map.of("status", "reassigned", "armyId", armyId, "newOwner", username);
+    }
     @GetMapping("/api/admin/ai/status")
     Map<String, Object> aiStatus() {
         var bots = jdbc.queryForList("""
