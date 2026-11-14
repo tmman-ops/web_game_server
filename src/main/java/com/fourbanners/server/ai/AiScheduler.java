@@ -6,6 +6,7 @@ import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
 @Component
+@org.springframework.boot.autoconfigure.condition.ConditionalOnProperty(name="game.ai.scheduler-enabled", havingValue="true", matchIfMissing=true)
 public class AiScheduler {
     private static final Logger log = LoggerFactory.getLogger(AiScheduler.class);
     private final AiPilotService pilot;

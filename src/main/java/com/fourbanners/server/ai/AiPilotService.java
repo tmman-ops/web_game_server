@@ -34,8 +34,8 @@ import com.fourbanners.server.world.CityArmyService;
 import com.fourbanners.server.world.WorldService;
 
 /**
- * Disabled-by-default deterministic AI pilot. There is deliberately no scheduler or inference
- * client: an administrator must explicitly initialize bots and request each due-decision pass.
+ * Deterministic AI pilot. An administrator must initialize bots before the scheduler can act.
+ * No inference client or paid model calls are used.
  */
 @Service
 public class AiPilotService {
@@ -153,13 +153,14 @@ public class AiPilotService {
         List<Movement> movements = new ArrayList<>();
         armies.publicMovements().forEach(a -> movements.add(new Movement(a.ownerId, a.countryId, a.cityId,
                 a.destinationCityId, a.departsAt, a.arrivesAt)));
-        return new Snapshot(now, me, world.world(), armies.own(userId), movements);
+        return new Snapshot(now, me, world.world(), armies.projectedOwn(userId), movements);
     }
 
     /** Goal-oriented economy policy. Each bot picks a short-term purpose based on its situation. */
     private Plan decide(Snapshot s) {
         List<Action> actions = new ArrayList<>();
         MeResponse state = s.privateState();
+        if (state.lands().isEmpty()) return new Plan("No surviving land; awaiting resettlement.", List.of(), new ArrayList<>());
         long money = state.player().money();
         MeResponse.LandDto land = state.lands().getFirst();
         long wood = land.wood(), iron = land.iron(), food = land.food();
@@ -169,12 +170,36 @@ public class AiPilotService {
         String purpose = choosePurpose(username, money, wood, iron, food, land, state);
         String reasonPrefix = "[" + purpose + "] ";
 
-        if (state.leaders().isEmpty() && state.recruitAvailableAt() == null) {
+        // Reserve deployment actions before spending the action budget on economy work.
+        List<CityArmy> candidates = new ArrayList<>(s.ownArmies());
+        java.util.Collections.shuffle(candidates, new Random(username.hashCode() ^ s.observedAt().toEpochMilli()));
+        int deploying = (int)candidates.stream().filter(a -> a.destinationCityId != null).count();
+        int quota = (candidates.size() + 1) / 2;
+        for (var army : candidates) {
+            if (deploying >= quota || actions.size() >= MAX_ACTIONS) break;
+            if (army.arrivesAt != null || army.destinationCityId != null) continue;
+            var source = s.publicWorld().cities().stream().filter(c -> c.id().equals(army.cityId)).findFirst().orElse(null);
+            if (source == null || source.battleActive() || !state.player().countryId().equals(source.countryId())) continue;
+            List<String> targets = new ArrayList<>();
+            for (var route : s.publicWorld().routes()) {
+                String target = route.from().equals(army.cityId) ? route.to() : route.to().equals(army.cityId) ? route.from() : null;
+                if (target != null && s.publicWorld().cities().stream().anyMatch(c -> c.id().equals(target)
+                        && state.player().countryId().equals(c.countryId()) && !c.battleActive())) targets.add(target);
+            }
+            if (targets.isEmpty()) continue;
+            java.util.Collections.shuffle(targets, new Random(army.id.hashCode() ^ s.observedAt().toEpochMilli()));
+            actions.add(new Action("MARCH", "Deploy toward the half-army quota using a safe friendly route.",
+                    Map.of("armyId", army.id, "targetCity", targets.getFirst())));
+            deploying++;
+        }
+
+        if (actions.size() < MAX_ACTIONS && state.leaders().isEmpty() && state.recruitAvailableAt() == null
+                && money >= balances.current().recruitCost()) {
             actions.add(new Action("RECRUIT", reasonPrefix + "Need a leader before acting.", Map.of("cityId", land.cityId())));
             money -= balances.current().recruitCost();
         }
 
-        boolean[] occupied = new boolean[16];
+        boolean[] occupied = new boolean[Balance.SLOTS];
         land.buildings().forEach(b -> occupied[b.slot()] = true);
         Set<Integer> pendingSlots = new HashSet<>();
         state.jobs().stream().filter(j -> "BUILD".equals(j.kind()) && land.id().equals(j.landId()))
@@ -232,18 +257,20 @@ public class AiPilotService {
                         && iron >= unit.iron() * count && food >= unit.food() * count) {
                     actions.add(new Action("TRAIN", reasonPrefix + "Train " + count + " " + trainType + " to counter " + enemy + ".",
                             Map.of("landId", land.id(), "type", trainType, "tier", 1, "count", count)));
+                    wood -= unit.wood() * count; iron -= unit.iron() * count; food -= unit.food() * count;
                 }
             }
         }
 
         // Establish a second land if money is high and purpose allows
         if ((purpose.contains("land") || purpose.contains("expand") || money > 1500)
-                && state.lands().size() < 3 && actions.size() < MAX_ACTIONS) {
+                && state.lands().size() < 3 && actions.size() < MAX_ACTIONS && money >= balances.current().landCost()) {
             // Pick a friendly city that is not the current one
             String home = land.cityId();
             String country = state.player().countryId();
             for (var city : s.publicWorld().cities()) {
-                if (country.equals(city.countryId()) && !home.equals(city.id())) {
+                if (country.equals(city.countryId()) && !home.equals(city.id()) && !city.battleActive()
+                        && state.lands().stream().noneMatch(l -> l.cityId().equals(city.id()))) {
                     actions.add(new Action("ESTABLISH_LAND", reasonPrefix + "Establish land in " + city.id() + ".",
                             Map.of("cityId", city.id())));
                     break;
@@ -255,62 +282,14 @@ public class AiPilotService {
                 && s.ownArmies() != null && s.ownArmies().isEmpty()
                 && actions.size() < MAX_ACTIONS) {
             var leader = state.leaders().get(0);
-            int soldiers = land.soldiers() == null ? 0 : land.soldiers().size();
+            var stock = land.soldiers().stream().filter(v -> v.count() > 0)
+                    .max(java.util.Comparator.comparingLong(MeResponse.SoldierDto::count)).orElse(null);
+            long soldiers = stock == null ? 0 : Math.min(Math.min(stock.count(), leader.leadership() * 20L), food / 5);
             if (soldiers > 0) {
-                int perSlot = Math.max(1, soldiers / 5);
-                    actions.add(new Action("FORM", reasonPrefix + "Form army across 5 slots.",
-                        Map.of("landId", land.id(), "leaderId", leader.id(), "type", "INFANTRY",
-                               "tier", 1, "count", perSlot, "food", 200, "x", 10, "y", 10,
-                               "slots", 5)));
-            }
-        }
-        // Attempt a friendly march if purpose involves attack and an army is idle
-        if ((purpose.contains("attack") || purpose.contains("defend")) && actions.size() < MAX_ACTIONS) {
-            var own = s.ownArmies();
-            if (own != null && !own.isEmpty()) {
-                var army = own.get(0);
-                // Find a connected city (neutral or same country)
-                String target = null;
-                for (var route : s.publicWorld().routes()) {
-                    if (route.from().equals(army.cityId)) { target = route.to(); break; }
-                    if (route.to().equals(army.cityId)) { target = route.from(); break; }
-                }
-                final String finalTarget = target;
-                if (finalTarget != null) {
-                    String kind = "MARCH";
-                    // Use ATTACK if target country differs; coordinate with country
-                    var targetCity = s.publicWorld().cities().stream().filter(ci -> ci.id().equals(finalTarget)).findFirst().orElse(null);
-                    String country = state.player().countryId();
-                    String shared = purpose.contains("defend")
-                            ? claimDefendCity(country, finalTarget)
-                            : claimAttackTarget(country, finalTarget);
-                    boolean doAttack = false;
-                    if (targetCity != null && targetCity.countryId() == null) {
-                        long def = neutralStrength(finalTarget);
-                        long ownStr = 0;
-                        if (army.slots != null) for (var sl : army.slots) ownStr += sl.count();
-                        if (ownStr >= def * 1.2) { kind = "ATTACK"; doAttack = true; }
-                    } else if (targetCity != null && !targetCity.countryId().equals(army.countryId)) {
-                        Long scouted = lastScoutStrength(username, finalTarget);
-                        if (scouted == null) {
-                            kind = "SCOUT"; doAttack = true;
-                            recordScout(username, finalTarget, 100); // placeholder until real recon
-                        } else {
-                            long ownStr = 0;
-                            if (army.slots != null) for (var sl : army.slots) ownStr += sl.count();
-                            if (ownStr >= scouted * 1.2) { kind = "ATTACK"; doAttack = true; }
-                        }
-                    } else {
-                        doAttack = true;
-                    }
-                    if (!doAttack) { /* skip */ } else
-                    // Prefer the shared target if different
-                    if (!shared.equals(finalTarget)) {
-                        // re-find route to shared target (simplified: keep original if no direct route)
-                    }
-                    actions.add(new Action(kind, reasonPrefix + kind + " toward " + finalTarget + ".",
-                            Map.of("armyId", army.id, "targetCity", finalTarget)));
-                }
+                actions.add(new Action("FORM", reasonPrefix + "Form available soldiers across five slots with five rounds of food.",
+                        Map.of("landId", land.id(), "leaderId", leader.id(), "type", stock.type(),
+                               "tier", stock.tier(), "food", soldiers * 5, "x", 10, "y", 10,
+                               "slots", 5, "totalCount", soldiers)));
             }
         }
         List<Outcome> outcomes = new ArrayList<>();
@@ -335,52 +314,6 @@ public class AiPilotService {
 
 
 
-    private void recordScout(String username, String city, long strength) {
-        try {
-            jdbc.update("INSERT INTO ai_scout(bot_username, target_city, estimated_strength) VALUES (?, ?, ?) ON CONFLICT (bot_username, target_city) DO UPDATE SET estimated_strength = EXCLUDED.estimated_strength, scouted_at = now()",
-                    username, city, strength);
-        } catch (Exception ignored) {}
-    }
-    private Long lastScoutStrength(String username, String city) {
-        try {
-            return jdbc.queryForObject("SELECT estimated_strength FROM ai_scout WHERE bot_username = ? AND target_city = ?", Long.class, username, city);
-        } catch (Exception e) { return null; }
-    }
-    private long neutralStrength(String cityId) {
-        try {
-            var bf = armies.city(cityId);
-            long total = 0;
-            for (var a : bf.armies()) {
-                if (a.slots != null) for (var s : a.slots) total += s.count();
-            }
-            return total;
-        } catch (Exception e) { return 0; }
-    }
-    private String claimAttackTarget(String countryId, String preferred) {
-        try {
-            // If country already has a target this cycle, join it
-            var existing = jdbc.queryForList("SELECT attack_target FROM ai_country_plan WHERE country_id = ?", countryId);
-            if (!existing.isEmpty() && existing.get(0).get("attack_target") != null) {
-                return (String) existing.get(0).get("attack_target");
-            }
-            // Otherwise claim the preferred target
-            jdbc.update("INSERT INTO ai_country_plan(country_id, attack_target) VALUES (?, ?) ON CONFLICT (country_id) DO UPDATE SET attack_target = EXCLUDED.attack_target, updated_at = now()",
-                    countryId, preferred);
-            return preferred;
-        } catch (Exception e) { return preferred; }
-    }
-
-    private String claimDefendCity(String countryId, String preferred) {
-        try {
-            var existing = jdbc.queryForList("SELECT defend_city FROM ai_country_plan WHERE country_id = ?", countryId);
-            if (!existing.isEmpty() && existing.get(0).get("defend_city") != null) {
-                return (String) existing.get(0).get("defend_city");
-            }
-            jdbc.update("INSERT INTO ai_country_plan(country_id, defend_city) VALUES (?, ?) ON CONFLICT (country_id) DO UPDATE SET defend_city = EXCLUDED.defend_city, updated_at = now()",
-                    countryId, preferred);
-            return preferred;
-        } catch (Exception e) { return preferred; }
-    }
     private String choosePurpose(String username, long money, long wood, long iron, long food,
                                  MeResponse.LandDto land, MeResponse state) {
         // Simple heuristic based on bot number and resource situation
@@ -514,14 +447,14 @@ public class AiPilotService {
             case "TRAIN" -> economy.train(userId, string(a, "landId"), string(a, "type"), integer(a, "tier"), integer(a, "count"));
             case "MARCH" -> armies.march(userId, string(a, "armyId"), string(a, "targetCity"));
             case "ATTACK" -> armies.attack(userId, string(a, "armyId"), string(a, "targetCity"));
-            case "SCOUT" -> armies.attack(userId, string(a, "armyId"), string(a, "targetCity"));
+            case "SCOUT" -> throw ApiException.conflict("SCOUT_UNAVAILABLE", "Scouting must not execute a hostile attack.");
             case "ESTABLISH_LAND" -> economy.establishLand(userId, string(a, "cityId"));
             case "FORM" -> {
                 int slots = integer(a, "slots");
                 if (slots < 1) slots = 1;
                 var slotList = new java.util.ArrayList<CityArmy.Slot>();
-                int per = integer(a, "count");
-                for (int i = 0; i < slots; i++) slotList.add(new CityArmy.Slot(integer(a, "tier"), per));
+                if (a.containsKey("totalCount")) slotList.addAll(CityArmy.distribute(integer(a, "tier"), longVal(a, "totalCount")));
+                else for (int i = 0; i < slots; i++) slotList.add(new CityArmy.Slot(integer(a, "tier"), integer(a, "count")));
                 armies.form(userId, new CityArmyService.Formation(
                         string(a, "landId"), string(a, "leaderId"), string(a, "type"),
                         slotList, longVal(a, "food"), integer(a, "x"), integer(a, "y")));

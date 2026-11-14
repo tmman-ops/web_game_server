@@ -59,6 +59,7 @@ class RestartPersistenceTest {
     private ConfigurableApplicationContext start(Path balance) {
         Map<String, Object> props = new HashMap<>(TestDb.properties(schema));
         props.put("server.port", "0");
+        props.put("game.battle.scheduler-enabled", "false");
         props.put("game.balance-path", balance == null ? "" : balance.toString());
         props.put("spring.main.banner-mode", "off");
         // Command-line arguments outrank application.properties (builder default properties do not).
@@ -278,6 +279,42 @@ class RestartPersistenceTest {
         assertThatThrownBy(() -> start(bad).close()).hasStackTraceContaining("landCost");
         Path noRules = balanceFile("norules.json", n -> n.remove("rules"));
         assertThatThrownBy(() -> start(noRules).close()).hasStackTraceContaining("rules");
+    }
+
+    @Test
+    void runningBattleResumesItsCheckpointAfterApplicationRestart() throws Exception {
+        String city;
+        long id, user;
+        String country;
+        try (var first=start(null)) {
+            var client=new ApiClient(port(first)); client.register("battle_restart", "restart-password-1");
+            var me=client.get("/api/me").body(); user=me.at("/player/id").asLong(); country=me.at("/player/countryId").asText();
+            var world=first.getBean(com.fourbanners.server.world.WorldService.class);
+            city=world.world().cities().stream().filter(c->c.countryId()==null).findFirst().orElseThrow().id();
+            var a=BattleEngineTest.army(java.util.UUID.randomUUID().toString(),country,9,4,1000,1000,1000,1000,1000);
+            a.cityId=city;a.ownerId=""+user;a.leaderId=java.util.UUID.randomUUID().toString();a.speed=90;
+            var d=BattleEngineTest.army("guard","neutral",10,1,7,9,11,13,17);d.cityId=city;
+            var jdbc=first.getBean(org.springframework.jdbc.core.JdbcTemplate.class);
+            jdbc.update("INSERT INTO army(id,user_id,leader_id,city_id,state) VALUES (?::uuid,?,?,?,?::jsonb)",a.id,user,a.leaderId,city,MAPPER.writeValueAsString(a));
+            jdbc.update("INSERT INTO city_garrison(city_id,armies) VALUES (?,?::jsonb)",city,MAPPER.writeValueAsString(java.util.List.of(d)));
+            var battles=first.getBean(com.fourbanners.server.battle.BattleService.class);battles.tick();
+            id=battles.latest(city).id();assertThat(battles.latest(city).status()).isEqualTo("RUNNING");
+            jdbc.update("UPDATE battle SET next_action_at=now()-interval '1 minute' WHERE id=?",id);battles.tick();
+            assertThat(battles.latest(city).event().get("kind")).isEqualTo("ATTACK");
+        }
+        try (var second=start(null)) {
+            var battles=second.getBean(com.fourbanners.server.battle.BattleService.class);
+            var jdbc=second.getBean(org.springframework.jdbc.core.JdbcTemplate.class);
+            assertThat(battles.latest(city).id()).isEqualTo(id);
+            assertThat(battles.latest(city).event().get("kind")).isEqualTo("ATTACK");
+            for(int n=0;n<10 && battles.latest(city).status().equals("RUNNING");n++) {
+                jdbc.update("UPDATE battle SET next_action_at=now()-interval '1 minute' WHERE id=?",id);battles.tick();
+            }
+            assertThat(battles.latest(city).status()).isEqualTo("DONE");
+            assertThat(second.getBean(com.fourbanners.server.world.WorldService.class).city(city).countryId()).isEqualTo(country);
+            assertThat(jdbc.queryForObject("SELECT (state->>'kills')::bigint FROM player_state WHERE user_id=?",Long.class,user)).isEqualTo(57);
+            battles.tick();assertThat(battles.latest(city).id()).isEqualTo(id);
+        }
     }
 
     /** Shifts every player's settlement instant into the past and lets {@code edit} adjust the state. */

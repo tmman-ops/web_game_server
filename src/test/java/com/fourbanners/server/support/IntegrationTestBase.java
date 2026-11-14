@@ -34,6 +34,8 @@ public abstract class IntegrationTestBase {
             registry.add(e.getKey(), e::getValue);
         }
         registry.add("game.world-seed", () -> "424242");
+        registry.add("game.battle.scheduler-enabled", () -> "false");
+        registry.add("game.ai.scheduler-enabled", () -> "false");
         registry.add("game.auth.login-attempts-per-ip", () -> "100000");
         registry.add("game.auth.registrations-per-ip", () -> "100000");
         registry.add("game.auth.registrations-global", () -> "100000");

@@ -115,7 +115,7 @@ class AdminApiTest extends IntegrationTestBase {
         assertThat(env.at("/balance/starter/wood").asLong()).isZero();
         assertThat(env.at("/balance/invention/tiers").size()).isEqualTo(4);
         assertThat(env.at("/balance/rules/buildingSecondsPerLevel").asLong()).isEqualTo(60);
-        assertThat(env.at("/balance/rules/trainingSecondsPerSoldier").asLong()).isEqualTo(2);
+        assertThat(env.at("/balance/rules/trainingSecondsPerSoldier").asLong()).isEqualTo(1);
         assertThat(env.at("/balance/rules/transferSecondsPerRoute").asLong()).isEqualTo(60);
         assertThat(env.at("/balance/rules/transferMoneyPerResource").asDouble()).isEqualTo(0.1);
         assertThat(env.at("/balance/rules/travelSecondsPerRoute/INFANTRY").asInt()).isEqualTo(120);

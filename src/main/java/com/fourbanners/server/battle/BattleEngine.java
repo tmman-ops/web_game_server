@@ -1,93 +1,223 @@
 package com.fourbanners.server.battle;
 
 import java.util.*;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fourbanners.server.api.ApiException;
 import com.fourbanners.server.world.CityArmy;
 
-/** Port of engine.ts rules: turn order, movement, range, food, counters, multi-round. */
-public class BattleEngine {
-    public static final int[] TIER_ATTACK = {4, 6, 9, 13};
-    public static final int[] TIER_HP = {20, 28, 38, 50};
-    public static final int ATTACK_MS = 2000;
-    public static final int MOVE_MS = 500;
-    public static final int ROUND_GAP_MS = 10000;
-    public static final int FOOD_PER = 1;
-    public static final Map<String, Integer> MOVEMENT = Map.of("INFANTRY", 3, "CAVALRY", 6, "ARCHER", 3);
-    public static final Map<String, Integer> RANGE = Map.of("INFANTRY", 1, "CAVALRY", 1, "ARCHER", 2);
+/** One deterministic rules engine for durable live battles and isolated simulations. No I/O. */
+public final class BattleEngine {
+    private static final ObjectMapper COPY = new ObjectMapper().findAndRegisterModules();
+    public static final int SIZE = 20;
 
-    public record Event(String type, int turn, String attackerId, String defenderId, long kills, int durationMs, String note) {}
+    public static class Settings {
+        public String defenderCountryId;
+        public double[] tierAttack = {4, 6, 9, 13};
+        public double[] tierHp = {20, 28, 38, 50};
+        public double foodPerSoldier = 1, counterBonus = .5, attackBaseline = 50;
+        public int maxRounds = 100;
+        public Map<String, Integer> movement = Map.of("INFANTRY", 3, "CAVALRY", 6, "ARCHER", 3);
+        public Map<String, Integer> range = Map.of("INFANTRY", 1, "CAVALRY", 1, "ARCHER", 2);
+    }
+    public record Outcome(String winner, String reason, int round) { }
+    public record Cell(int x, int y) { }
+    public record Frame(Map<String, Object> event, List<CityArmy> armies) { }
+    public record Step(State state, List<Frame> frames) { }
+    public static class State {
+        public Settings settings;
+        public int round;
+        public List<CityArmy> armies = new ArrayList<>(), pending = new ArrayList<>();
+        public List<String> turnQueue = new ArrayList<>();
+        public Outcome outcome;
+        public List<Map<String, Object>> log = new ArrayList<>();
+        public long nextSeq = 1;
+    }
 
-    public static List<Event> run(List<CityArmy> armies, int maxRounds) {
-        List<Event> events = new ArrayList<>();
-        Set<String> depleted = new HashSet<>();
-        int turn = 0;
-        while (hasTwoSides(armies) && turn < maxRounds) {
-            turn++;
-            var order = new ArrayList<>(armies);
-            order.sort((a, b) -> b.speed != a.speed ? Integer.compare(b.speed, a.speed) : a.id.compareTo(b.id));
-            for (CityArmy atk : order) {
-                if (atk.slots.isEmpty()) continue;
-                if (depleted.contains(atk.id)) {
-                    events.add(new Event("no_food", turn, atk.id, null, 0, 1000, ""));
-                    continue;
+    public static State create(List<CityArmy> armies, Settings settings) {
+        if (armies == null || settings == null) invalid();
+        State s = new State(); s.settings = copy(settings, Settings.class);
+        s.armies = new ArrayList<>(armies.stream().map(a -> copy(a, CityArmy.class)).toList());
+        validate(s);
+        s.armies.forEach(a -> { a.slots.removeIf(slot -> slot.count() == 0); a.side = side(a, s); });
+        s.armies.removeIf(a -> a.slots.isEmpty());
+        return s;
+    }
+
+    /** Simulation input is untrusted, but never references real army/player records. */
+    public static void validate(State s) {
+        if (s == null || s.settings == null || s.armies == null || s.pending == null
+                || s.turnQueue == null || s.log == null || s.nextSeq < 1
+                || s.round < 0 || s.round > 100) invalid();
+        Settings c = s.settings;
+        if (c.defenderCountryId == null || c.defenderCountryId.isBlank() || c.maxRounds < 1 || c.maxRounds > 100
+                || !bounded(c.attackBaseline, .01, 10000) || !bounded(c.counterBonus, 0, 10)
+                || !bounded(c.foodPerSoldier, 0, 1000) || c.tierAttack == null || c.tierHp == null
+                || c.tierAttack.length != 4 || c.tierHp.length != 4 || c.movement == null || c.range == null) invalid();
+        for (int i = 0; i < 4; i++) if (!bounded(c.tierAttack[i], 0, 10000) || !bounded(c.tierHp[i], .01, 10000)) invalid();
+        for (String type : List.of("INFANTRY", "CAVALRY", "ARCHER")) {
+            if (c.movement.get(type) == null || c.range.get(type) == null || c.movement.get(type) < 0
+                    || c.movement.get(type) > 20 || c.range.get(type) < 1 || c.range.get(type) > 20) invalid();
+        }
+        Set<String> ids = new HashSet<>(), countries = new HashSet<>();
+        countries.add(c.defenderCountryId);
+        for (CityArmy a : concat(s.armies, s.pending)) {
+            if (a == null || a.id == null || !ids.add(a.id) || a.countryId == null || a.type == null
+                    || !c.movement.containsKey(a.type) || a.x < 0 || a.y < 0 || a.x >= SIZE || a.y >= SIZE
+                    || a.attack < 0 || a.attack > 10000 || a.speed < 0 || a.speed > 10000
+                    || !bounded(a.food, 0, 1_000_000_000) || a.slots == null || a.slots.size() > 5) invalid();
+            for (var slot : a.slots) if (slot == null || slot.tier() < 1 || slot.tier() > 4
+                    || slot.count() < 0 || slot.count() > 100_000) invalid();
+            countries.add(a.countryId);
+        }
+        if (countries.size() > 2) throw ApiException.badRequest("TWO_COUNTRIES_ONLY", "Only the defending and one attacking country may fight.");
+    }
+    private static boolean bounded(double n, double min, double max) { return Double.isFinite(n) && n >= min && n <= max; }
+    private static void invalid() { throw ApiException.badRequest("INVALID_BATTLE", "Invalid battle state or settings."); }
+    private static List<CityArmy> concat(List<CityArmy> a, List<CityArmy> b) {
+        List<CityArmy> result = new ArrayList<>(a); result.addAll(b); return result;
+    }
+    public static <T> T copy(T value, Class<T> type) { return COPY.convertValue(value, type); }
+    private static String side(CityArmy a, State s) { return a.countryId.equals(s.settings.defenderCountryId) ? "DEFENDER" : "ATTACKER"; }
+    public static long total(CityArmy a) { return a.slots.stream().mapToLong(CityArmy.Slot::count).sum(); }
+
+    /** Advance exactly one leader turn; frames capture each slot separately for both viewers. */
+    public static Step step(State input) {
+        State s = copy(input, State.class);
+        s.armies.forEach(a -> a.slots.removeIf(slot -> slot.count() == 0));
+        s.armies.removeIf(a -> a.slots.isEmpty());
+        s.pending.forEach(a -> a.slots.removeIf(slot -> slot.count() == 0));
+        s.pending.removeIf(a -> a.slots.isEmpty());
+        s.turnQueue.removeIf(id -> s.armies.stream().noneMatch(a -> a.id.equals(id)));
+        List<Frame> frames = new ArrayList<>();
+        if (s.outcome != null) return new Step(s, frames);
+        if (s.turnQueue.isEmpty()) {
+            s.round++;
+            emit(s, frames, "ROUND_START");
+            List<String> admitted = new ArrayList<>();
+            for (var it = s.pending.iterator(); it.hasNext();) {
+                CityArmy a = it.next(); a.side = side(a, s);
+                if (s.armies.stream().anyMatch(o -> !o.countryId.equals(a.countryId) && o.x == a.x && o.y == a.y)) {
+                    emit(s, frames, "REINFORCEMENT_DELAYED", "armyId", a.id); continue;
                 }
-                CityArmy def = nearestEnemy(atk, armies);
-                if (def == null || def.slots.isEmpty()) continue;
-                int dist = Math.abs(def.x - atk.x) + Math.abs(def.y - atk.y);
-                int range = RANGE.getOrDefault(atk.type, 1);
-                int move = MOVEMENT.getOrDefault(atk.type, 3);
-                // Move closer if out of range
-                if (dist > range && move > 0) {
-                    int steps = Math.min(move, dist - range);
-                    int dx = Integer.signum(def.x - atk.x), dy = Integer.signum(def.y - atk.y);
-                    for (int i = 0; i < steps; i++) {
-                        if (Math.abs(def.x - atk.x) >= Math.abs(def.y - atk.y)) atk.x += dx; else atk.y += dy;
-                    }
-                    events.add(new Event("move", turn, atk.id, null, steps, steps * MOVE_MS, ""));
-                    dist = Math.abs(def.x - atk.x) + Math.abs(def.y - atk.y);
-                }
-                if (dist > range) continue;
-                // Food check
-                long cost = atk.slots.stream().mapToLong(s -> s.count() * FOOD_PER).sum();
-                if (atk.food < cost) { depleted.add(atk.id); events.add(new Event("no_food", turn, atk.id, null, 0, 1000, "")); continue; }
-                atk.food -= cost;
-                // Attack
-                boolean counter = isCounter(atk.type, def.type);
-                double mult = (atk.attack / 50.0) * (counter ? 1.5 : 1.0);
-                var front = def.slots.get(0);
-                long dmg = (long) (front.count() * TIER_ATTACK[Math.min(front.tier()-1, 3)] * mult);
-                long kills = Math.min(front.count(), dmg / Math.max(1, TIER_HP[Math.min(front.tier()-1, 3)]));
-                if (kills > 0) {
-                    def.slots.set(0, new CityArmy.Slot(front.tier(), front.count() - kills));
-                    if (def.slots.get(0).count() <= 0) def.slots.remove(0);
-                    events.add(new Event("attack", turn, atk.id, def.id, kills, ATTACK_MS, counter ? "counter" : ""));
-                }
+                s.armies.add(a); admitted.add(a.id); it.remove();
             }
-            events.add(new Event("round_end", turn, null, null, 0, ROUND_GAP_MS, ""));
+            if (!admitted.isEmpty()) emit(s, frames, "REINFORCEMENTS", "armyIds", admitted);
+            if (finishElimination(s, frames)) return new Step(s, frames);
+            s.turnQueue = new ArrayList<>(s.armies.stream().sorted(Comparator.comparingInt((CityArmy a) -> -a.speed)
+                    .thenComparing(a -> a.id)).map(a -> a.id).toList());
         }
-        events.add(new Event("ended", turn, null, null, 0, 0, winner(armies)));
-        return events;
-    }
-
-    private static boolean hasTwoSides(List<CityArmy> armies) {
-        return armies.stream().filter(a -> !a.slots.isEmpty()).map(a -> a.countryId).distinct().count() >= 2;
-    }
-
-    private static CityArmy nearestEnemy(CityArmy atk, List<CityArmy> armies) {
-        CityArmy best = null; int bestDist = Integer.MAX_VALUE;
-        for (CityArmy o : armies) {
-            if (o.countryId.equals(atk.countryId) || o.slots.isEmpty()) continue;
-            int d = Math.abs(o.x - atk.x) + Math.abs(o.y - atk.y);
-            if (d < bestDist || (d == bestDist && (best == null || o.id.compareTo(best.id) < 0))) { best = o; bestDist = d; }
+        CityArmy actor = null;
+        while (actor == null && !s.turnQueue.isEmpty()) {
+            String id = s.turnQueue.removeFirst();
+            actor = s.armies.stream().filter(a -> a.id.equals(id)).findFirst().orElse(null);
         }
-        return best;
+        if (actor != null) turn(s, frames, actor);
+        s.turnQueue.removeIf(id -> s.armies.stream().noneMatch(a -> a.id.equals(id)));
+        if (s.outcome == null && s.turnQueue.isEmpty() && s.round >= s.settings.maxRounds)
+            finish(s, frames, "DEFENDER", "ROUND_LIMIT");
+        return new Step(s, frames);
     }
 
-    private static boolean isCounter(String a, String d) {
-        return ("INFANTRY".equals(a) && "ARCHER".equals(d)) || ("ARCHER".equals(a) && "CAVALRY".equals(d)) || ("CAVALRY".equals(a) && "INFANTRY".equals(d));
+    private static void turn(State s, List<Frame> frames, CityArmy a) {
+        emit(s, frames, "TURN_START", "armyId", a.id);
+        if (!a.foodDepleted && a.slots.stream().noneMatch(slot -> slot.count() * s.settings.foodPerSoldier <= a.food)) {
+            a.foodDepleted = true; emit(s, frames, "FOOD_DEPLETED", "armyId", a.id);
+        }
+        if (a.foodDepleted) {
+            emit(s, frames, "NO_FOOD_FOCUS", "armyId", a.id);
+            move(s, frames, a, path(s, a, null)); return;
+        }
+        CityArmy target = nearest(s, a, Integer.MAX_VALUE);
+        int range = s.settings.range.get(a.type);
+        if (target != null && distance(a.x, a.y, target.x, target.y) > range) move(s, frames, a, path(s, a, target));
+        for (int i = 0; i < a.slots.size(); i++) {
+            var slot = a.slots.get(i);
+            CityArmy enemy = nearest(s, a, range);
+            if (enemy == null) { if (i == 0) emit(s, frames, "NO_TARGET", "armyId", a.id); break; }
+            double food = slot.count() * s.settings.foodPerSoldier;
+            if (food > a.food) {
+                emit(s, frames, "SLOT_NO_FOOD", "armyId", a.id, "slotIndex", i, "tier", slot.tier(),
+                        "soldiers", slot.count(), "foodNeeded", food, "foodLeft", a.food); continue;
+            }
+            a.food -= food;
+            var front = enemy.slots.getFirst();
+            boolean counter = Map.of("INFANTRY", "ARCHER", "ARCHER", "CAVALRY", "CAVALRY", "INFANTRY").get(a.type).equals(enemy.type);
+            double damage = slot.count() * s.settings.tierAttack[slot.tier() - 1] * a.attack / s.settings.attackBaseline
+                    * (counter ? 1 + s.settings.counterBonus : 1);
+            long kills = Math.min(front.count(), (long) Math.floor(damage / s.settings.tierHp[front.tier() - 1] + 1e-9));
+            enemy.slots.set(0, new CityArmy.Slot(front.tier(), front.count() - kills));
+            emit(s, frames, "ATTACK", "armyId", a.id, "troopType", a.type, "slotIndex", i, "tier", slot.tier(),
+                    "soldiers", slot.count(), "targetId", enemy.id, "targetType", enemy.type, "targetTier", front.tier(),
+                    "from", new Cell(a.x, a.y), "to", new Cell(enemy.x, enemy.y), "distance", distance(a.x,a.y,enemy.x,enemy.y),
+                    "counter", counter, "damage", damage, "kills", kills, "foodSpent", food);
+            if (front.count() == kills) {
+                enemy.slots.removeFirst(); emit(s, frames, "SLOT_DESTROYED", "armyId", enemy.id, "tier", front.tier());
+            }
+            if (enemy.slots.isEmpty()) {
+                s.armies.remove(enemy); emit(s, frames, "ARMY_DESTROYED", "armyId", enemy.id);
+                if (finishElimination(s, frames)) return;
+            }
+        }
     }
+    private static CityArmy nearest(State s, CityArmy a, int range) {
+        return s.armies.stream().filter(o -> !o.countryId.equals(a.countryId) && total(o) > 0
+                && distance(a.x,a.y,o.x,o.y) <= range).min(Comparator.comparingInt((CityArmy o) -> distance(a.x,a.y,o.x,o.y))
+                .thenComparing(o -> o.id)).orElse(null);
+    }
+    private static int distance(int x, int y, int tx, int ty) { return Math.abs(x-tx) + Math.abs(y-ty); }
 
-    private static String winner(List<CityArmy> armies) {
-        var sides = armies.stream().filter(a -> !a.slots.isEmpty()).map(a -> a.countryId).distinct().toList();
-        return sides.size() == 1 ? sides.get(0) : "draw";
+    /** BFS avoids enemy cells; stable ties use fewest steps, then y/x. Null target means nearest edge. */
+    private static List<Cell> path(State s, CityArmy a, CityArmy target) {
+        Set<Integer> blocked = new HashSet<>();
+        for (CityArmy o : s.armies) if (!o.countryId.equals(a.countryId)) blocked.add(o.y * SIZE + o.x);
+        int[] steps = new int[SIZE*SIZE], parent = new int[SIZE*SIZE];
+        Arrays.fill(steps, -1); Arrays.fill(parent, -1);
+        int start = a.y * SIZE + a.x; steps[start] = 0;
+        ArrayDeque<Integer> queue = new ArrayDeque<>(); queue.add(start);
+        int limit = target == null ? SIZE*SIZE : s.settings.movement.get(a.type);
+        while (!queue.isEmpty()) {
+            int k = queue.remove(); if (steps[k] >= limit) continue;
+            for (int[] d : new int[][]{{0,-1},{-1,0},{1,0},{0,1}}) {
+                int x = k % SIZE + d[0], y = k / SIZE + d[1], n = y * SIZE + x;
+                if (x < 0 || y < 0 || x >= SIZE || y >= SIZE || steps[n] >= 0 || blocked.contains(n)) continue;
+                steps[n] = steps[k]+1; parent[n] = k; queue.add(n);
+            }
+        }
+        int best = start; long score = Long.MAX_VALUE;
+        for (int k = 0; k < steps.length; k++) if (steps[k] >= 0) {
+            int x = k % SIZE, y = k / SIZE;
+            long candidate;
+            if (target == null) {
+                if (x != 0 && y != 0 && x != SIZE-1 && y != SIZE-1) continue;
+                candidate = steps[k] * 1000L + k;
+            } else {
+                int distance = distance(x,y,target.x,target.y);
+                candidate = (distance <= s.settings.range.get(a.type) ? 0 : 100_000_000L + distance * 1_000_000L) + steps[k]*1000L+k;
+            }
+            if (candidate < score) { score = candidate; best = k; }
+        }
+        LinkedList<Cell> result = new LinkedList<>();
+        for (int k = best; k != -1; k = parent[k]) result.addFirst(new Cell(k % SIZE, k / SIZE));
+        return result.subList(0, Math.min(result.size(), s.settings.movement.get(a.type)+1));
+    }
+    private static void move(State s, List<Frame> frames, CityArmy a, List<Cell> path) {
+        if (path.size() < 2) return;
+        a.x = path.getLast().x(); a.y = path.getLast().y();
+        emit(s, frames, "MOVE", "armyId", a.id, "path", path);
+    }
+    private static boolean finishElimination(State s, List<Frame> frames) {
+        boolean defender = s.armies.stream().anyMatch(a -> side(a,s).equals("DEFENDER") && total(a)>0);
+        boolean attacker = s.armies.stream().anyMatch(a -> side(a,s).equals("ATTACKER") && total(a)>0);
+        if (defender && attacker) return false;
+        finish(s, frames, attacker ? "ATTACKER" : "DEFENDER", "ELIMINATION"); return true;
+    }
+    private static void finish(State s, List<Frame> frames, String winner, String reason) {
+        s.outcome = new Outcome(winner, reason, s.round); s.turnQueue.clear();
+        emit(s, frames, "BATTLE_END", "outcome", s.outcome);
+    }
+    private static void emit(State s, List<Frame> frames, String kind, Object... values) {
+        Map<String,Object> event = new LinkedHashMap<>(); event.put("kind",kind); event.put("seq",s.nextSeq++); event.put("round",s.round);
+        for (int i=0;i<values.length;i+=2) event.put((String)values[i],values[i+1]);
+        s.log.add(event); frames.add(new Frame(event,s.armies.stream().map(a -> copy(a,CityArmy.class)).toList()));
     }
 }

@@ -53,6 +53,7 @@ public class CityArmyService {
 
     @Transactional
     public Battlefield city(String cityId) {
+        lockCommands();
         WorldService.CityDto city = requireCity(cityId);
         List<CityArmy> armies = new ArrayList<>();
         if (city.countryId() == null) {
@@ -70,13 +71,23 @@ public class CityArmyService {
             arrive(a, now);
             if (a.cityId.equals(cityId) && a.destinationCityId == null) armies.add(a);
         }
-        return new Battlefield(cityId, GRID_SIZE, "PEACE", gates(city), armies);
+        armies.sort(java.util.Comparator.comparing((CityArmy a) -> a.stationedAt == null ? Instant.EPOCH : a.stationedAt)
+                .thenComparing(a -> a.id));
+        return new Battlefield(cityId, GRID_SIZE, inBattle(cityId) ? "BATTLE" : "PEACE", gates(city), armies);
     }
 
+    @Transactional
     public List<CityArmy> own(long userId) {
+        lockCommands();
+        List<CityArmy> armies = projectedOwn(userId);
+        armies.forEach(a -> arrive(a, clock.instant()));
+        return armies;
+    }
+
+    /** Detached projection for planning; reading a dry run must not settle live arrivals. */
+    public List<CityArmy> projectedOwn(long userId) {
         List<CityArmy> armies = jdbc.query("SELECT state::text FROM army WHERE user_id = ? ORDER BY id",
                 (rs, i) -> read(rs.getString(1)), userId);
-        armies.forEach(a -> arrive(a, clock.instant()));
         return armies;
     }
 
@@ -92,6 +103,7 @@ public class CityArmyService {
     @Transactional
     public List<CityArmy> form(long userId, Formation f) {
         Balance b = balances.current(); // Lock order: balance, player, army.
+        lockCommands();
         PlayerStateStore.Locked p = requirePlayer(userId);
         Instant now = clock.instant();
         PlayerState s = p.state();
@@ -139,6 +151,7 @@ public class CityArmyService {
         a.countryId = p.countryId(); a.color = color(p.countryId()); a.cityId = land.cityId;
         a.type = f.type(); a.x = f.x(); a.y = f.y(); a.food = f.food(); a.slots = slots;
         a.attack = leader.attack; a.speed = leader.speed; a.leadership = leader.leadership;
+        a.stationedAt = now;
         jdbc.update("INSERT INTO army(id,user_id,leader_id,city_id,state) VALUES (?::uuid,?,?,?,?::jsonb)",
                 a.id, userId, a.leaderId, a.cityId, write(a));
         players.save(userId, s);
@@ -161,6 +174,7 @@ public class CityArmyService {
         Balance b = balances.current();
         return mutate(userId, id, a -> {
             friendly(a.countryId, targetCity);
+            requireAdmission(targetCity, a.countryId);
             if (world.world().routes().stream().noneMatch(r -> (r.from().equals(a.cityId) && r.to().equals(targetCity))
                     || (r.to().equals(a.cityId) && r.from().equals(targetCity)))) {
                 throw ApiException.badRequest("NO_ROUTE", "Choose a directly connected friendly city.");
@@ -179,6 +193,7 @@ public class CityArmyService {
     public List<CityArmy> attack(long userId, String id, String targetCity) {
         Balance b = balances.current();
         return mutate(userId, id, a -> {
+            requireAdmission(targetCity, a.countryId);
             if (world.world().routes().stream().noneMatch(r -> (r.from().equals(a.cityId) && r.to().equals(targetCity))
                     || (r.to().equals(a.cityId) && r.from().equals(targetCity)))) {
                 throw ApiException.badRequest("NO_ROUTE", "Choose a directly connected city.");
@@ -193,6 +208,7 @@ public class CityArmyService {
     @Transactional
     public List<CityArmy> disband(long userId, String id, String landId) {
         Balance b = balances.current();
+        lockCommands();
         PlayerStateStore.Locked p = requirePlayer(userId);
         CityArmy a = lockArmy(userId, id);
         idle(a);
@@ -213,6 +229,7 @@ public class CityArmyService {
     }
 
     private List<CityArmy> mutate(long userId, String id, Consumer<CityArmy> command) {
+        lockCommands();
         CityArmy a = lockArmy(userId, id);
         idle(a);
         command.accept(a);
@@ -230,84 +247,56 @@ public class CityArmyService {
 
     private void idle(CityArmy a) {
         if (a.arrivesAt != null) throw ApiException.conflict("ARMY_MOVING", "Wait for this army to arrive first.");
+        if (inBattle(a.cityId)) throw ApiException.conflict("ARMY_IN_BATTLE", "An army in combat cannot move or disband.");
     }
 
-
-    /** Simplified battle resolution using the same counter and damage rules as the UI simulator. */
-    public java.util.List<String> resolveBattle(String cityId) {
-        System.out.println("[resolveBattle] city=" + cityId);
-        Instant now = clock.instant();
-        List<CityArmy> all = new ArrayList<>();
-        for (CityArmy a : jdbc.query("SELECT state::text FROM army WHERE city_id = ? AND state->>'destinationCityId' IS NULL",
-                (rs, i) -> read(rs.getString(1)), cityId)) {
-            arrive(a, now);
-            if (a.cityId.equals(cityId) && a.destinationCityId == null) all.add(a);
-        }
-        // Include or generate neutral garrison
-        try {
-            jdbc.update("INSERT INTO city_garrison(city_id, armies) VALUES (?, ?::jsonb) ON CONFLICT DO NOTHING",
-                    cityId, write(generate(requireCity(cityId))));
-            String json = jdbc.queryForObject("SELECT armies::text FROM city_garrison WHERE city_id = ?", String.class, cityId);
-            if (json != null) {
-                var garrison = mapper.readValue(json, new com.fasterxml.jackson.core.type.TypeReference<List<CityArmy>>() {});
-                all.addAll(garrison);
-            }
-        } catch (Exception e) { System.err.println("garrison load: " + e); }
-        System.out.println("[resolveBattle] total armies=" + all.size() + " countries=" + all.stream().map(a -> a.countryId).distinct().count());
-        if (all.size() < 2) { System.out.println("[resolveBattle] not enough armies"); return java.util.List.of(); }
-        // Group by country
-        var byCountry = new java.util.HashMap<String, List<CityArmy>>();
-        for (CityArmy a : all) byCountry.computeIfAbsent(a.countryId, k -> new ArrayList<>()).add(a);
-        System.out.println("[resolveBattle] countries=" + byCountry.keySet());
-        if (byCountry.size() < 2) { System.out.println("[resolveBattle] not enough countries"); return java.util.List.of(); }
-        // Simple pairwise: each army attacks the first opposing army
-        long[] attack = {4, 6, 9, 13};
-        long[] hp = {20, 28, 38, 50};
-        for (CityArmy atk : all) {
-            CityArmy def = null;
-            for (CityArmy o : all) if (!o.countryId.equals(atk.countryId) && !o.slots.isEmpty()) { def = o; break; }
-            if (def == null || atk.slots.isEmpty()) continue;
-            boolean counter = isCounter(atk.type, def.type);
-            double mult = (atk.attack / 50.0) * (counter ? 1.5 : 1.0);
-            var front = def.slots.get(0);
-            long dmg = (long) (front.count() * attack[Math.min(front.tier()-1, 3)] * mult);
-            long kills = Math.min(front.count(), dmg / Math.max(1, hp[Math.min(front.tier()-1, 3)]));
-            System.out.println("[resolveBattle] " + atk.id + " -> " + def.id + " kills=" + kills);
-            if (kills > 0) {
-                def.slots.set(0, new CityArmy.Slot(front.tier(), front.count() - kills));
-                if (def.slots.get(0).count() <= 0) def.slots.remove(0);
-            }
-        }
-        // Persist survivors
-        var garrisonLeft = new ArrayList<CityArmy>();
-        for (CityArmy a : all) {
-            if (a.id != null && a.id.startsWith(cityId + "-neutral")) {
-                if (!a.slots.isEmpty()) garrisonLeft.add(a);
-            } else if (a.slots.isEmpty()) {
-                jdbc.update("DELETE FROM army WHERE id = ?::uuid", a.id);
-            } else {
-                jdbc.update("UPDATE army SET state = ?::jsonb WHERE id = ?::uuid", write(a), a.id);
-            }
-        }
-        jdbc.update("UPDATE city_garrison SET armies = ?::jsonb WHERE city_id = ?", write(garrisonLeft), cityId);
-        return all.stream().map(a -> a.id + ":" + a.countryId + ":" + a.type).toList();
+    /** Serialize army commands with battle checkpoints; caller must hold a transaction. */
+    public void lockCommands() {
+        balances.current(); // Keep the same lock order as economy/balance publication.
+        jdbc.queryForObject("SELECT pg_advisory_xact_lock(1178752084)::text", String.class);
     }
 
-    private boolean isCounter(String attacker, String defender) {
-        return ("INFANTRY".equals(attacker) && "ARCHER".equals(defender))
-            || ("ARCHER".equals(attacker) && "CAVALRY".equals(defender))
-            || ("CAVALRY".equals(attacker) && "INFANTRY".equals(defender));
+    public boolean inBattle(String cityId) {
+        return jdbc.queryForObject("SELECT count(*) FROM battle WHERE city_id=? AND status='RUNNING'", Integer.class, cityId) > 0;
     }
+
+    private boolean admitted(String cityId, String country) {
+        return jdbc.queryForObject("SELECT count(*) FROM battle WHERE city_id=? AND status='RUNNING' "
+                + "AND checkpoint->>'defenderCountryId' <> ? AND checkpoint->>'attackerCountryId' <> ?",
+                Integer.class, cityId, country, country) == 0;
+    }
+    private void requireAdmission(String cityId, String country) {
+        if (!admitted(cityId, country)) throw ApiException.conflict("BATTLE_FULL", "Two other countries are already fighting here.");
+    }
+
+    /** The scheduler settles travel even if no player is watching. */
+    @Transactional
+    public void settleArrivals() {
+        lockCommands();
+        jdbc.query("SELECT state::text FROM army WHERE state->>'arrivesAt' IS NOT NULL ORDER BY state->>'arrivesAt', id",
+                (rs, i) -> read(rs.getString(1))).forEach(a -> arrive(a, clock.instant()));
+    }
+
     private void arrive(CityArmy a, Instant now) {
         if (a.arrivesAt == null) return;
         if (!now.isBefore(a.arrivesAt)) {
             String dest = a.destinationCityId;
-            if (dest != null) a.cityId = dest;
+            if (dest != null && !admitted(dest, a.countryId)) {
+                long seconds = Math.max(1, java.time.Duration.between(a.departsAt, a.arrivesAt).toSeconds());
+                a.destinationCityId = a.cityId; a.targetX = a.x; a.targetY = a.y;
+                a.departsAt = now; a.arrivesAt = now.plusSeconds(seconds);
+                saveArmy(a); return;
+            }
+            if (dest != null) { a.cityId = dest; a.stationedAt = a.arrivesAt; }
             a.x = a.targetX; a.y = a.targetY;
             a.arrivesAt = null; a.departsAt = null; a.destinationCityId = null; a.targetX = null; a.targetY = null;
-            if (dest != null) resolveBattle(dest);
+            saveArmy(a);
         }
         // During local repositioning, the persisted start and target are sufficient for clients to animate.
+    }
+
+    public void saveArmy(CityArmy a) {
+        jdbc.update("UPDATE army SET city_id=?,state=?::jsonb WHERE id=?::uuid", a.cityId, write(a), a.id);
     }
 
     private PlayerStateStore.Locked requirePlayer(long userId) {
@@ -388,7 +377,7 @@ public class CityArmyService {
             a.x = position % GRID_SIZE; a.y = position / GRID_SIZE;
             a.attack = a.speed = 50 + (weight - 1) * 15;
             a.leadership = Math.max(50, (count + 19) / 20); a.food = count * 20L;
-            a.slots.add(new CityArmy.Slot(i < 6 ? 1 : i < 9 ? 3 : 4, count));
+            a.slots.addAll(CityArmy.distribute(i < 6 ? 1 : i < 9 ? 3 : 4, count));
             result.add(a);
         }
         return result;

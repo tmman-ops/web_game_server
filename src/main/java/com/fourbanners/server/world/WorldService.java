@@ -38,7 +38,11 @@ public class WorldService {
     }
 
     public record CityDto(String id, String name, String nameZh, int x, int y, String countryId, double multiplier,
-                          boolean initial, int neutralSoldiers) {
+                          boolean initial, int neutralSoldiers, boolean battleActive) {
+        public CityDto(String id, String name, String nameZh, int x, int y, String countryId, double multiplier,
+                       boolean initial, int neutralSoldiers) {
+            this(id,name,nameZh,x,y,countryId,multiplier,initial,neutralSoldiers,false);
+        }
     }
 
     public record RouteDto(String from, String to) {
@@ -138,7 +142,10 @@ public class WorldService {
     }
 
     public CityDto city(String id) {
-        return id == null ? null : cityById.get(id);
+        if (id == null || !cityById.containsKey(id)) return null;
+        return jdbc.queryForObject("SELECT id,name,name_zh,x,y,country_id,multiplier,initial,neutral_soldiers FROM city WHERE id=?",
+                (rs,i) -> new CityDto(rs.getString(1),rs.getString(2),rs.getString(3),rs.getInt(4),rs.getInt(5),
+                        rs.getString(6),rs.getDouble(7),rs.getBoolean(8),rs.getInt(9)),id);
     }
 
     public Map<String, Double> multipliers() {
@@ -146,6 +153,10 @@ public class WorldService {
     }
 
     public WorldDto world() {
+        List<CityDto> cities = jdbc.query("SELECT id,name,name_zh,x,y,country_id,multiplier,initial,neutral_soldiers, "
+                + "EXISTS(SELECT 1 FROM battle b WHERE b.city_id=city.id AND b.status='RUNNING') FROM city ORDER BY sort_order",
+                (rs,i) -> new CityDto(rs.getString(1),rs.getString(2),rs.getString(3),rs.getInt(4),rs.getInt(5),
+                        rs.getString(6),rs.getDouble(7),rs.getBoolean(8),rs.getInt(9),rs.getBoolean(10)));
         Map<String, Integer> players = new HashMap<>();
         jdbc.query("SELECT country_id, count(*) FROM player_state GROUP BY country_id",
                 rs -> {

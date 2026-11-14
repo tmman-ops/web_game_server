@@ -43,13 +43,13 @@ public class AdminController {
     private final AdminAccess access;
     private final BalanceService balances;
     private final JdbcTemplate jdbc;
-    private final CityArmyService armies;
+    private final com.fourbanners.server.battle.BattleService battles;
 
-    public AdminController(AdminAccess access, BalanceService balances, JdbcTemplate jdbc, CityArmyService armies) {
+    public AdminController(AdminAccess access, BalanceService balances, JdbcTemplate jdbc, com.fourbanners.server.battle.BattleService battles) {
         this.access = access;
         this.balances = balances;
         this.jdbc = jdbc;
-        this.armies = armies;
+        this.battles = battles;
     }
 
     @GetMapping("/api/admin/balance")
@@ -102,19 +102,15 @@ public class AdminController {
     @PostMapping("/api/admin/cities/{cityId}/battle")
     Map<String, Object> triggerBattle(@AuthenticationPrincipal GamePrincipal p, @PathVariable String cityId) {
         requireAdmin(p);
-        var result = armies.resolveBattle(cityId);
-        return Map.of("status", "triggered", "cityId", cityId, "armies", result);
+        battles.startIfNeeded(cityId);
+        return Map.of("status", "triggered", "cityId", cityId);
     }
     
     @PostMapping("/api/admin/reassign-army")
     Map<String, Object> reassignArmy(@AuthenticationPrincipal GamePrincipal p, @RequestBody Map<String, Object> body) {
         requireAdmin(p);
-        String armyId = String.valueOf(body.get("armyId"));
-        String username = String.valueOf(body.get("username"));
-        Long newOwner = jdbc.queryForObject("SELECT id FROM game_user WHERE username = ?", Long.class, username);
-        if (newOwner == null) throw new IllegalArgumentException("User not found");
-        jdbc.update("UPDATE army SET state = jsonb_set(state, '{ownerId}', to_jsonb(?)) WHERE id = ?", String.valueOf(newOwner), armyId);
-        return Map.of("status", "reassigned", "armyId", armyId, "newOwner", username);
+        throw ApiException.conflict("REASSIGNMENT_DISABLED",
+                "Armies cannot be reassigned independently of their soldiers, leader and country.");
     }
     @GetMapping("/api/admin/ai/status")
     Map<String, Object> aiStatus() {

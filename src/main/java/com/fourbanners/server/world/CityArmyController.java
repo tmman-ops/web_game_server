@@ -35,6 +35,8 @@ public class CityArmyController {
     }
     @GetMapping("/api/cities/{cityId}/battle/stream")
     SseEmitter stream(@PathVariable String cityId) { return battles.stream(cityId); }
+    @GetMapping("/api/cities/{cityId}/battle")
+    Map<String, BattleService.Snapshot> battle(@PathVariable String cityId) { return java.util.Collections.singletonMap("battle", battles.latest(cityId)); }
     @PostMapping("/api/cities/{cityId}/battle")
     Map<String, String> start(@PathVariable String cityId) { battles.startIfNeeded(cityId); return Map.of("status", "started"); }
     @PostMapping("/api/armies/{id}/attack")
