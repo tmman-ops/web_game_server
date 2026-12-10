@@ -33,31 +33,39 @@ public class BattleService {
     private final ObjectMapper mapper;
     private final CityArmyService armies;
     private final WorldService world;
-    private final PlayerStateStore players;
+    private final BattleSettlementService settlement;
     private final BalanceService balances;
     private final Clock clock;
+    private final org.springframework.transaction.support.TransactionTemplate transaction;
+    private static final org.slf4j.Logger LOG=org.slf4j.LoggerFactory.getLogger(BattleService.class);
     private final Map<String, List<SseEmitter>> emitters = new ConcurrentHashMap<>();
 
     public BattleService(JdbcTemplate jdbc, ObjectMapper mapper, CityArmyService armies, WorldService world,
-                         PlayerStateStore players, BalanceService balances, Clock clock) {
+                         BattleSettlementService settlement, BalanceService balances, Clock clock, org.springframework.transaction.PlatformTransactionManager manager) {
         this.jdbc=jdbc; this.mapper=mapper; this.armies=armies; this.world=world;
-        this.players=players; this.balances=balances; this.clock=clock;
+        this.settlement=settlement; this.balances=balances; this.clock=clock;
+        transaction=new org.springframework.transaction.support.TransactionTemplate(manager);
+        transaction.setTimeout(5);
     }
 
     /** Arrival, admission and checkpoints share the command lock, including across server processes. */
-    @Transactional
     public void tick() {
-        armies.lockCommands();
-        armies.settleArrivals();
+        isolated("arrivals",()->armies.settleArrivals());
         for (String city : jdbc.queryForList("SELECT DISTINCT city_id FROM army WHERE state->>'destinationCityId' IS NULL ORDER BY city_id", String.class))
-            startLocked(city);
+            isolated("city "+city,()->startLocked(city));
         for (Long id : jdbc.queryForList("SELECT id FROM battle WHERE status='RUNNING' AND next_action_at<=? ORDER BY id",
-                Long.class, Timestamp.from(clock.instant()))) advance(id);
+                Long.class, Timestamp.from(clock.instant()))) isolated("battle "+id,()->advance(id));
+    }
+    private void isolated(String label,Runnable action) {
+        try {transaction.executeWithoutResult(tx->{
+            jdbc.execute("SET LOCAL lock_timeout = '500ms'");
+            balances.current();armies.lockCommands();action.run();
+        });} catch(RuntimeException e) {LOG.warn("Deferred {} after a failed transaction: {}",label,e.getMessage());}
     }
 
     @Transactional
     public void startIfNeeded(String cityId) {
-        armies.lockCommands(); armies.settleArrivals(); startLocked(cityId);
+        balances.current();armies.lockCommands(); armies.settleArrivals(); startLocked(cityId);
     }
     private void startLocked(String cityId) {
         if (armies.inBattle(cityId)) return;
@@ -71,10 +79,11 @@ public class BattleService {
         List<CityArmy> participants = new ArrayList<>();
         for (CityArmy a : field) {
             if (a.countryId.equals(defender) || a.countryId.equals(attacker)) {
-                a.arrivesAt=null; a.departsAt=null; a.targetX=null; a.targetY=null;
+                armies.refreshLeader(a);
+                a.arrivesAt=null; a.departsAt=null; a.targetX=null; a.targetY=null; a.destinationCityId=null;
                 if (a.ownerId != null) armies.saveArmy(a);
                 participants.add(a);
-            } else returnHome(a);
+            } else settlement.returnHome(a);
         }
         var settings = new BattleEngine.Settings(); settings.defenderCountryId=defender;
         c.state=BattleEngine.create(participants,settings);
@@ -90,16 +99,17 @@ public class BattleService {
         Set<String> known=new HashSet<>(); c.roster.forEach(a -> known.add(a.id));
         for (CityArmy a : armies.city(cityId).armies()) if (!known.contains(a.id) && BattleEngine.total(a)>0) {
             if (a.countryId.equals(c.defenderCountryId) || a.countryId.equals(c.attackerCountryId)) {
-                a.arrivesAt=null; a.departsAt=null; a.targetX=null; a.targetY=null;
+                armies.refreshLeader(a);
+                a.arrivesAt=null; a.departsAt=null; a.targetX=null; a.targetY=null; a.destinationCityId=null;
                 c.state.pending.add(a); c.roster.add(BattleEngine.copy(a,CityArmy.class));
                 if (a.ownerId != null) armies.saveArmy(a);
-            } else returnHome(a);
+            } else settlement.returnHome(a);
         }
         int delay=0; String status="RUNNING";
         while (delay == 0) {
             if (c.cursor == c.frames.size()) {
                 if (c.state.outcome != null) {
-                    finish(cityId,c); status="DONE"; break;
+                    finish(id,cityId,c); status="DONE"; break;
                 }
                 var step=BattleEngine.step(c.state); c.state=step.state(); c.frames=step.frames(); c.cursor=0;
             }
@@ -138,52 +148,10 @@ public class BattleService {
                 json(c.visible.stream().filter(a -> a.ownerId == null).toList()),cityId);
     }
     /** One final transaction commits ownership, land destruction, survivors and kill credit exactly once. */
-    private void finish(String cityId, Checkpoint c) {
-        String winner=c.state.outcome.winner().equals("DEFENDER") ? c.defenderCountryId : c.attackerCountryId;
+    private void finish(long id,String cityId, Checkpoint c) {
         c.visible=copyArmies(c.state.armies); persistVisible(cityId,c);
-        boolean captured=!winner.equals(c.defenderCountryId);
-        Map<Long,Long> kills=new HashMap<>();
-        Map<String,CityArmy> roster=new HashMap<>(); c.roster.forEach(a -> roster.put(a.id,a));
-        for (var event : c.state.log) if ("ATTACK".equals(event.get("kind"))) {
-            CityArmy a=roster.get((String)event.get("armyId"));
-            if (a != null && a.ownerId != null) kills.merge(Long.parseLong(a.ownerId),((Number)event.get("kills")).longValue(),Long::sum);
-        }
-        var balance=balances.current();
-        for (Long user : jdbc.queryForList("SELECT user_id FROM player_state ORDER BY user_id FOR UPDATE",Long.class)) {
-            var player=players.lockAndLoad(user); var state=player.state();
-            boolean losesLand=captured && !winner.equals(player.countryId()) && state.lands.stream().anyMatch(l -> l.cityId.equals(cityId));
-            if (!losesLand && !kills.containsKey(user)) continue;
-            Production.settle(state,balance,world.multipliers(),clock.instant());
-            state.kills+=kills.getOrDefault(user,0L);
-            if (losesLand) {
-                Set<String> lost=new HashSet<>(); state.lands.removeIf(l -> { if (!l.cityId.equals(cityId)) return false; lost.add(l.id); return true; });
-                state.jobs.removeIf(j -> lost.contains(j.landId) || lost.contains(j.targetLandId));
-            }
-            players.save(user,state);
-        }
-        if (captured) {
-            jdbc.update("UPDATE city SET country_id=?,neutral_soldiers=0 WHERE id=?",winner,cityId);
-            jdbc.update("DELETE FROM city_garrison WHERE city_id=?",cityId);
-        }
-        // Defeated surviving attackers and waiting troops leave, rather than restart the same war.
-        for (CityArmy a : concat(c.state.armies,c.state.pending)) if (!a.countryId.equals(winner) && a.ownerId != null) returnHome(a);
+        settlement.finish(id,cityId,c);
     }
-    private void returnHome(CityArmy a) {
-        var map=world.world(); Map<String,List<String>> routes=new HashMap<>();
-        for (var r : map.routes()) { routes.computeIfAbsent(r.from(),k->new ArrayList<>()).add(r.to()); routes.computeIfAbsent(r.to(),k->new ArrayList<>()).add(r.from()); }
-        Set<String> friendly=new HashSet<>(); for (var city : map.cities()) if (a.countryId.equals(city.countryId())) friendly.add(city.id());
-        Map<String,Integer> distance=new LinkedHashMap<>(); ArrayDeque<String> queue=new ArrayDeque<>(); distance.put(a.cityId,0); queue.add(a.cityId);
-        String destination=null;
-        while (!queue.isEmpty()) {
-            String city=queue.remove(); if (friendly.contains(city) && !city.equals(a.cityId)) { destination=city; break; }
-            for (String next : routes.getOrDefault(city,List.of())) if (!distance.containsKey(next)) { distance.put(next,distance.get(city)+1); queue.add(next); }
-        }
-        if (destination == null) { jdbc.update("DELETE FROM army WHERE id=?::uuid",a.id); return; }
-        a.destinationCityId=destination; a.targetX=10; a.targetY=10; a.departsAt=clock.instant();
-        a.arrivesAt=a.departsAt.plusSeconds((long)distance.get(destination)*balances.current().rules().travelSecondsPerRoute().get(a.type));
-        a.foodDepleted=false; armies.saveArmy(a);
-    }
-    private List<CityArmy> concat(List<CityArmy> a,List<CityArmy> b) { var result=new ArrayList<>(a);result.addAll(b);return result; }
     private List<CityArmy> copyArmies(List<CityArmy> a) { return new ArrayList<>(a.stream().map(v->BattleEngine.copy(v,CityArmy.class)).toList()); }
     public Snapshot latest(String cityId) {
         var rows=jdbc.queryForList("SELECT id,status,checkpoint::text AS data FROM battle WHERE city_id=? AND checkpoint IS NOT NULL ORDER BY id DESC LIMIT 1",cityId);
@@ -198,7 +166,7 @@ public class BattleService {
         return new Snapshot(id,cityId,status,state,c.roster,c.event,c.durationMs);
     }
     public SseEmitter stream(String cityId) {
-        SseEmitter e=new SseEmitter(60_000L); var list=emitters.computeIfAbsent(cityId,k->new CopyOnWriteArrayList<>()); list.add(e);
+        SseEmitter e=new SseEmitter(0L); var list=emitters.computeIfAbsent(cityId,k->new CopyOnWriteArrayList<>()); list.add(e);
         Runnable remove=()->{list.remove(e);if(list.isEmpty())emitters.remove(cityId,list);};
         e.onCompletion(remove); e.onTimeout(remove); e.onError(ex->remove.run());
         var snapshot=latest(cityId); if(snapshot!=null) try { e.send(snapshot); } catch(Exception ex) {remove.run();}

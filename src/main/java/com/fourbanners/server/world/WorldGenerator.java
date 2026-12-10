@@ -118,7 +118,7 @@ public final class WorldGenerator {
                 // Ten prime cities cannot divide evenly among four corners: opposite corners
                 // get three and the other pair two, keeping the original 50/40/10 ratio.
                 double mult = p == quad.get(6) && (q == 1 || q == 2) ? 1.0 : p.mult();
-                int soldiers = p.initial() ? 0 : neutralSoldiers(rnd, mult);
+                int soldiers = p.initial() ? 0 : neutralSoldiers(mult);
                 cities.add(new City(String.format("city-%03d", n + 1), name[0], name[1], x, y,
                         p.initial() ? COUNTRIES.get(q).id() : null, mult, p.initial(), soldiers));
                 n++;
@@ -132,11 +132,139 @@ public final class WorldGenerator {
         return new World(COUNTRIES, cities, routes);
     }
 
-    private static int neutralSoldiers(Random rnd, double mult) {
-        int base = mult >= 3 ? 2000 : mult >= 1.5 ? 700 : 300;
-        int spread = mult >= 3 ? 1000 : mult >= 1.5 ? 400 : 300;
-        return (base + rnd.nextInt(spread + 1)) / 10 * 10;
+    private static int neutralSoldiers(double mult) {
+        return mult >= 3 ? 15000 : mult >= 1.5 ? 6000 : 2000;
     }
+
+    /** Add 50 neutral settlements and alternate roads without moving cities or removing routes. */
+    public static World expand(World original, long seed) {
+        Random rnd = new Random(seed ^ 0x455850414e44L);
+        List<City> cities = new ArrayList<>(original.cities());
+        List<int[]> edges = new ArrayList<>();
+        var indexes = new java.util.HashMap<String, Integer>();
+        for (int i = 0; i < cities.size(); i++) indexes.put(cities.get(i).id(), i);
+        for (Route r : original.routes()) edges.add(new int[] {indexes.get(r.from()), indexes.get(r.to())});
+        Set<String> names = new HashSet<>();
+        for (City c : cities) names.add(c.name());
+        int nextId = cities.stream().mapToInt(c -> Integer.parseInt(c.id().substring(5))).max().orElse(0) + 1;
+        for (int i = 0; i < 50; i++) {
+            // Round-robin quadrants, choosing open space away from both settlements and roads.
+            int q = i % 4;
+            City best = null;
+            double clearance = -1;
+            for (int attempt = 0; attempt < 1000; attempt++) {
+                int x = 40 + rnd.nextInt(WIDTH / 2 - 80) + (q % 2) * WIDTH / 2;
+                int y = 40 + rnd.nextInt(HEIGHT / 2 - 80) + (q / 2) * HEIGHT / 2;
+                if (i >= 45) { x = 560 + rnd.nextInt(481); y = 320 + rnd.nextInt(361); }
+                City candidate = new City("", "", "", x, y, null, 1, false, 0);
+                if (i >= 45 && cities.stream().anyMatch(c -> c.initial() && dist(c, candidate) <= 350)) continue;
+                double gap = cities.stream().mapToDouble(c -> dist(c, candidate)).min().orElse(1000);
+                for (int[] e : edges) gap = Math.min(gap, pointSegmentDistance(candidate, cities.get(e[0]), cities.get(e[1])) * 2);
+                if (gap > clearance) { best = candidate; clearance = gap; }
+            }
+            String[] name = null;
+            for (String[] p : PREFIXES) {
+                for (String[] s : SUFFIXES) {
+                    if (names.add(p[0] + s[0])) { name = new String[] {p[0] + s[0], p[1] + s[1]}; break; }
+                }
+                if (name != null) break;
+            }
+            if (name == null) throw new IllegalStateException("No unused city names");
+            // 25 basic, 20 productive, five prime settlements across all four quadrants.
+            double mult = i < 25 ? 1 : i < 45 ? 1.5 : 3;
+            int n = cities.size();
+            cities.add(new City(String.format("city-%03d", nextId++), name[0], name[1], best.x(), best.y(),
+                    null, mult, false, neutralSoldiers(mult)));
+            List<Integer> neighbours = new ArrayList<>();
+            for (int j = 0; j < n; j++) neighbours.add(j);
+            neighbours.sort(Comparator.comparingDouble(j -> dist(cities.get(n), cities.get(j))));
+            boolean linked = false;
+            for (int j : neighbours) {
+                int[] edge = {j, n};
+                if (crossesAny(cities, edge, edges) || passesNearCity(cities, edge)) continue;
+                edges.add(edge); linked = true; break;
+            }
+            if (!linked) throw new IllegalStateException("Could not connect new city");
+        }
+        Set<Long> present = new HashSet<>();
+        int[] degree = new int[cities.size()];
+        for (int[] e : edges) { present.add(key(e[0], e[1])); degree[e[0]]++; degree[e[1]]++; }
+        List<int[]> candidates = new ArrayList<>();
+        for (int i = 0; i < cities.size(); i++) for (int j = i + 1; j < cities.size(); j++) {
+            if (dist(cities.get(i), cities.get(j)) <= 200) candidates.add(new int[] {i, j});
+        }
+        candidates.sort(Comparator.comparingDouble(e -> dist(cities.get(e[0]), cities.get(e[1]))));
+        for (int[] e : candidates) {
+            if (present.contains(key(e[0], e[1])) || degree[e[0]] >= MAX_DEGREE || degree[e[1]] >= MAX_DEGREE
+                    || crossesAny(cities, e, edges) || passesNearCity(cities, e)) continue;
+            edges.add(e); present.add(key(e[0], e[1])); degree[e[0]]++; degree[e[1]]++;
+        }
+        List<Route> routes = edges.stream().map(e -> {
+            String a = cities.get(e[0]).id(), b = cities.get(e[1]).id();
+            return a.compareTo(b) < 0 ? new Route(a, b) : new Route(b, a);
+        }).sorted(Comparator.comparing(Route::from).thenComparing(Route::to)).toList();
+        return new World(original.countries(), List.copyOf(cities), routes);
+    }
+
+    /** Protect starting clusters; two guarded corridors per neighbouring region, randomized tiers elsewhere. */
+    public static World rebalance(World original, long seed) {
+        return rebalance(original, seed, false);
+    }
+
+    public static World rebalance(World original, long seed, boolean preserveRoads) {
+        var byId = new java.util.HashMap<String, City>();
+        original.cities().forEach(c -> byId.put(c.id(), c));
+        Set<String> protectedCities = new HashSet<>();
+        original.cities().stream().filter(City::initial).forEach(c -> protectedCities.add(c.id()));
+        for (Route r : original.routes()) {
+            if (byId.get(r.from()).initial()) protectedCities.add(r.to());
+            if (byId.get(r.to()).initial()) protectedCities.add(r.from());
+        }
+        Random rnd = new Random(seed ^ 0x464f525453L);
+        List<Route> shuffled = new ArrayList<>(original.routes());
+        Collections.shuffle(shuffled, rnd);
+        List<Route> roads = new ArrayList<>();
+        Set<String> triangles = new HashSet<>();
+        var corridors = new java.util.HashMap<Integer,Integer>();
+        for (Route r : shuffled) {
+            int a = region(byId.get(r.from())), b = region(byId.get(r.to()));
+            if (a == b) { roads.add(r); continue; }
+            int pair = Math.min(a,b)*4 + Math.max(a,b);
+            if (!preserveRoads && (protectedCities.contains(r.from()) || protectedCities.contains(r.to()) || corridors.getOrDefault(pair,0)>=2)) continue;
+            roads.add(r); triangles.add(r.from()); triangles.add(r.to());
+            corridors.merge(pair,1,Integer::sum);
+        }
+        if (!connected(original.cities(), roads)) throw new IllegalStateException("Guarded map would disconnect a starting region");
+        List<City> candidates = new ArrayList<>(original.cities());
+        Collections.shuffle(candidates,rnd);
+        Set<String> squares = new HashSet<>();
+        int[] squareCounts = new int[4];
+        int[] triangleCounts = new int[4];
+        for (String id : triangles) triangleCounts[region(byId.get(id))]++;
+        for (City c : candidates) {
+            if (squareCounts[region(c)]==4) continue;
+            if (protectedCities.contains(c.id()) || triangles.contains(c.id())) continue;
+            if (original.cities().stream().anyMatch(s -> s.initial() && dist(c,s)<=350)) continue;
+            squares.add(c.id());
+            squareCounts[region(c)]++;
+        }
+        for (City c : candidates) {
+            if (triangleCounts[region(c)]>=8) continue;
+            if (!protectedCities.contains(c.id()) && !squares.contains(c.id()) && triangles.add(c.id())) triangleCounts[region(c)]++;
+        }
+        if (java.util.Arrays.stream(squareCounts).anyMatch(n -> n!=4)
+                || java.util.Arrays.stream(triangleCounts).anyMatch(n -> n!=8)
+                || triangles.stream().anyMatch(protectedCities::contains)) throw new IllegalStateException("Not enough safe cities for equal regional tiers");
+        List<City> cities = original.cities().stream().map(c -> {
+            double mult = squares.contains(c.id()) ? 3 : triangles.contains(c.id()) ? 1.5 : 1;
+            return new City(c.id(),c.name(),c.nameZh(),c.x(),c.y(),c.countryId(),mult,c.initial(),
+                    c.countryId()==null ? neutralSoldiers(mult) : c.neutralSoldiers());
+        }).toList();
+        roads.sort(Comparator.comparing(Route::from).thenComparing(Route::to));
+        return new World(original.countries(),cities,List.copyOf(roads));
+    }
+
+    private static int region(City c) { return (c.x()>=WIDTH/2?1:0)+(c.y()>=HEIGHT/2?2:0); }
 
     private static boolean sample(Random rnd, List<int[]> pts, int count, int x0, int x1, int y0, int y1) {
         int placed = 0;

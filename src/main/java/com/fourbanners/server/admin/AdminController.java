@@ -44,12 +44,28 @@ public class AdminController {
     private final BalanceService balances;
     private final JdbcTemplate jdbc;
     private final com.fourbanners.server.battle.BattleService battles;
+    private final com.fourbanners.server.alliance.AllianceService alliances;
+    @org.springframework.beans.factory.annotation.Value("${game.ai.scheduler-enabled:true}")
+    private boolean aiSchedulerEnabled;
 
-    public AdminController(AdminAccess access, BalanceService balances, JdbcTemplate jdbc, com.fourbanners.server.battle.BattleService battles) {
+    public AdminController(AdminAccess access, BalanceService balances, JdbcTemplate jdbc, com.fourbanners.server.battle.BattleService battles, com.fourbanners.server.alliance.AllianceService alliances) {
         this.access = access;
         this.balances = balances;
         this.jdbc = jdbc;
         this.battles = battles;
+        this.alliances = alliances;
+    }
+
+    @GetMapping("/api/admin/alliances")
+    Map<String,Object> alliances(@AuthenticationPrincipal GamePrincipal p) {
+        requireAdmin(p);
+        return Map.of("alliances",alliances.all());
+    }
+
+    @GetMapping("/api/admin/alliances/{id}")
+    com.fourbanners.server.alliance.AllianceService.Detail alliance(@AuthenticationPrincipal GamePrincipal p,@PathVariable long id) {
+        requireAdmin(p);
+        return alliances.adminDetail(id);
     }
 
     @GetMapping("/api/admin/balance")
@@ -113,9 +129,10 @@ public class AdminController {
                 "Armies cannot be reassigned independently of their soldiers, leader and country.");
     }
     @GetMapping("/api/admin/ai/status")
-    Map<String, Object> aiStatus() {
+    Map<String, Object> aiStatus(@AuthenticationPrincipal GamePrincipal p) {
+        requireAdmin(p);
         var bots = jdbc.queryForList("""
-            SELECT u.username, b.next_decision_at, b.created_at
+            SELECT u.username, b.personality, b.next_decision_at, b.created_at
             FROM ai_bot b JOIN game_user u ON u.id = b.user_id
             ORDER BY b.next_decision_at
             """);
@@ -131,7 +148,7 @@ public class AdminController {
                 Object aj = row.get("actions_json");
                 if (aj != null) row.put("actions", aj.toString());
             }
-        return Map.of("bots", bots, "recentDecisions", recent, "schedulerEnabled", true);
+        return Map.of("bots", bots, "recentDecisions", recent, "schedulerEnabled", aiSchedulerEnabled);
     }
 
 

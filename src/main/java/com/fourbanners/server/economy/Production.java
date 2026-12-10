@@ -100,6 +100,8 @@ public final class Production {
             s.money += days * (double) balance.dailyMoney(s.level);
             s.lastDailyDate = today;
         }
+        // Existing players keep their historical kill credit; past days use the old level.
+        s.level=Math.max(s.level,Progression.level(s.kills,Progression.PLAYER_BASE));
     }
 
     /** Earliest PENDING job due by {@code now}; ties keep creation order. */

@@ -14,6 +14,7 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.time.Instant;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.function.Consumer;
 
@@ -59,12 +60,50 @@ class RestartPersistenceTest {
     private ConfigurableApplicationContext start(Path balance) {
         Map<String, Object> props = new HashMap<>(TestDb.properties(schema));
         props.put("server.port", "0");
+        props.put("game.world-seed", "424242");
         props.put("game.battle.scheduler-enabled", "false");
         props.put("game.balance-path", balance == null ? "" : balance.toString());
         props.put("spring.main.banner-mode", "off");
         // Command-line arguments outrank application.properties (builder default properties do not).
         String[] args = props.entrySet().stream().map(e -> "--" + e.getKey() + "=" + e.getValue()).toArray(String[]::new);
         return new SpringApplicationBuilder(GameServerApplication.class).run(args);
+    }
+
+    @Test
+    void expansionPreservesOldWorldAndAccountAndOnlyRunsOnce() throws Exception {
+        ApiClient player;
+        JsonNode oldCities;
+        String landId;
+        try (var first = start(null)) {
+            player = new ApiClient(port(first));
+            player.register("expansion_user", "expansion-password");
+            landId = player.get("/api/me").body().at("/lands/0/id").asText();
+            var jdbc = first.getBean(org.springframework.jdbc.core.JdbcTemplate.class);
+            // Simulate an existing 100-city world, retaining its live accounts and ownership.
+            jdbc.update("DELETE FROM route WHERE from_city>'city-100' OR to_city>'city-100'");
+            jdbc.update("DELETE FROM city WHERE id>'city-100'");
+            jdbc.update("UPDATE world_meta SET map_revision=1");
+            oldCities = player.get("/api/world").body().get("cities");
+        }
+        JsonNode expanded;
+        try (var second = start(null)) {
+            ApiClient same = new ApiClient(port(second));
+            player.cookies().getCookieStore().getCookies()
+                    .forEach(cookie -> same.cookies().getCookieStore().add(java.net.URI.create("http://127.0.0.1"), cookie));
+            expanded = same.get("/api/world").body();
+            assertThat(expanded.get("cities").size()).isEqualTo(150);
+            assertThat(same.get("/api/me").body().at("/lands/0/id").asText()).isEqualTo(landId);
+            for (var old : oldCities) if (old.get("id").asText().compareTo("city-100")<=0) {
+                assertThat(expanded.get("cities")).anySatisfy(c -> {
+                    for (String field:List.of("id","name","x","y","countryId","initial")) assertThat(c.get(field)).isEqualTo(old.get(field));
+                });
+            }
+        }
+        try (var third = start(null)) {
+            var again = new ApiClient(port(third)).get("/api/world").body();
+            assertThat(again.get("cities")).isEqualTo(expanded.get("cities"));
+            assertThat(again.get("routes")).isEqualTo(expanded.get("routes"));
+        }
     }
 
     private static int port(ConfigurableApplicationContext ctx) {
@@ -204,6 +243,56 @@ class RestartPersistenceTest {
     }
 
     @Test
+    void neutralRebalancePreservesOwnedCitiesAndActiveBattles() throws Exception {
+        Flyway.configure().dataSource(TestDb.URL, TestDb.USERNAME, TestDb.PASSWORD)
+                .schemas(schema).defaultSchema(schema).target("12").load().migrate();
+        execute("INSERT INTO country VALUES ('azure','Azure','青龍','#00f',0)");
+        execute("INSERT INTO city VALUES ('circle','Circle','圓',100,100,null,1,false,300,0),"
+                + "('triangle','Triangle','三角',200,100,null,1.5,false,700,1),"
+                + "('square','Square','方',300,100,null,3,false,2500,2),"
+                + "('owned','Owned','領地',400,100,'azure',1,false,0,3),"
+                + "('active','Active','交戰',500,100,null,1,false,450,4)");
+        execute("INSERT INTO city_garrison SELECT id,'[{\"id\":\"existing\"}]'::jsonb FROM city");
+        execute("INSERT INTO battle(city_id,status,checkpoint) VALUES ('active','RUNNING','{\"keep\":true}')");
+        Flyway.configure().dataSource(TestDb.URL, TestDb.USERNAME, TestDb.PASSWORD)
+                .schemas(schema).defaultSchema(schema).load().migrate();
+        assertThat(query("SELECT string_agg(neutral_soldiers::text,',' ORDER BY sort_order) FROM city"))
+                .isEqualTo("2000,6000,15000,0,450");
+        assertThat(query("SELECT string_agg(city_id,',' ORDER BY city_id) FROM city_garrison")).isEqualTo("active,owned");
+        assertThat(query("SELECT checkpoint->>'keep' FROM battle WHERE city_id='active'")).isEqualTo("true");
+        assertThat(query("SELECT armies->0->>'id' FROM city_garrison WHERE city_id='owned'")).isEqualTo("existing");
+    }
+
+    @Test void soldierCompensationIsOnceOnlyAndKeepsDeployedArmiesAndDeadlines() throws Exception {
+        var flyway=Flyway.configure().dataSource(TestDb.URL,TestDb.USERNAME,TestDb.PASSWORD).schemas(schema).defaultSchema(schema);
+        flyway.target("18").load().migrate();
+        execute("INSERT INTO country VALUES ('azure','Azure','青龍','#00f',0)");
+        execute("INSERT INTO city VALUES ('home','Home','家',100,100,'azure',1,true,0,0),('away','Away','外',200,100,null,1,false,2000,1)");
+        execute("INSERT INTO game_user(username,password_hash) VALUES ('compensation','x')");
+        execute("INSERT INTO player_state(user_id,country_id,home_city_id,state) SELECT id,'azure','home','{\"money\":123,\"leaders\":[{\"leadership\":50}],\"lands\":[{\"cityId\":\"home\",\"soldiers\":[{\"type\":\"INFANTRY\",\"tier\":1,\"count\":7}]}],\"jobs\":[{\"kind\":\"TRAIN\",\"count\":13,\"finishesAt\":\"2027-01-01T00:00:00Z\"},{\"kind\":\"BUILD\",\"targetLevel\":2}]}'::jsonb FROM game_user");
+        execute("INSERT INTO army(id,user_id,leader_id,city_id,state) SELECT '00000000-0000-0000-0000-000000000001',id,'leader','away','{\"type\":\"INFANTRY\",\"food\":99,\"slots\":[{\"tier\":1,\"count\":11},{\"tier\":2,\"count\":3}]}'::jsonb FROM game_user");
+        execute("INSERT INTO city_garrison VALUES ('away','[{\"count\":2000}]')");
+        execute("INSERT INTO battle(city_id,status,checkpoint) VALUES ('away','RUNNING','{\"keep\":true}')");
+        execute("INSERT INTO balance_state(id,balance,loaded_at) VALUES(1,'{\"units\":{\"INFANTRY\":{\"tiers\":[{\"money\":1,\"wood\":11,\"iron\":2,\"food\":5}]}}}',now())");
+        String armyBefore=query("SELECT state::text FROM army");
+        Flyway.configure().dataSource(TestDb.URL,TestDb.USERNAME,TestDb.PASSWORD).schemas(schema).defaultSchema(schema).load().migrate();
+        var result=MAPPER.readTree(query("SELECT state::text FROM player_state"));
+        assertThat(result.at("/lands/0/soldiers/0/count").asLong()).isEqualTo(79); // 7×5 + 11×4
+        assertThat(result.at("/lands/0/soldiers/1/count").asLong()).isEqualTo(12);
+        assertThat(result.at("/jobs/0/count").asInt()).isEqualTo(65);
+        assertThat(result.at("/jobs/0/finishesAt").asText()).isEqualTo("2027-01-01T00:00:00Z");
+        assertThat(result.at("/jobs/1/targetLevel").asInt()).isEqualTo(2);
+        assertThat(result.at("/money").asInt()).isEqualTo(123);
+        assertThat(result.at("/leaders/0/leadership").asInt()).isEqualTo(50);
+        assertThat(query("SELECT state::text FROM army")).isEqualTo(armyBefore);
+        assertThat(query("SELECT armies->0->>'count' FROM city_garrison")).isEqualTo("2000");
+        assertThat(query("SELECT checkpoint->>'keep' FROM battle")).isEqualTo("true");
+        assertThat(MAPPER.readTree(query("SELECT balance::text FROM balance_state")).at("/units/INFANTRY/tiers/0/wood").asDouble()).isEqualTo(2.2);
+        Flyway.configure().dataSource(TestDb.URL,TestDb.USERNAME,TestDb.PASSWORD).schemas(schema).defaultSchema(schema).load().migrate();
+        assertThat(MAPPER.readTree(query("SELECT state::text FROM player_state"))).isEqualTo(result);
+    }
+
+    @Test
     void migrationFromV1KeepsUsersAndUpgradesTheStoredBalance() throws Exception {
         Flyway.configure().dataSource(TestDb.URL, TestDb.USERNAME, TestDb.PASSWORD)
                 .schemas(schema).defaultSchema(schema).target("1").load().migrate();
@@ -224,7 +313,7 @@ class RestartPersistenceTest {
         try (ConfigurableApplicationContext app = start(null)) {
             JsonNode catalog = new ApiClient(port(app)).get("/api/catalog").body();
             assertThat(catalog.get("landCost").asLong()).as("stored values kept, not bundled defaults").isEqualTo(777);
-            assertThat(catalog.get("revision").asLong()).isEqualTo(2);
+            assertThat(catalog.get("revision").asLong()).isEqualTo(3);
             assertThat(catalog.at("/rules/resourceMaxLevel").asInt()).isEqualTo(10);
             assertThat(catalog.at("/rules/militaryMaxLevel").asInt()).isEqualTo(10);
         }
@@ -284,6 +373,7 @@ class RestartPersistenceTest {
     @Test
     void runningBattleResumesItsCheckpointAfterApplicationRestart() throws Exception {
         String city;
+        String report;
         long id, user;
         String country;
         try (var first=start(null)) {
@@ -314,6 +404,13 @@ class RestartPersistenceTest {
             assertThat(second.getBean(com.fourbanners.server.world.WorldService.class).city(city).countryId()).isEqualTo(country);
             assertThat(jdbc.queryForObject("SELECT (state->>'kills')::bigint FROM player_state WHERE user_id=?",Long.class,user)).isEqualTo(57);
             battles.tick();assertThat(battles.latest(city).id()).isEqualTo(id);
+            report=jdbc.queryForObject("SELECT report::text FROM battle_report WHERE battle_id=? AND user_id=?",String.class,id,user);
+        }
+        try(var third=start(null)) {
+            third.getBean(com.fourbanners.server.battle.BattleService.class).tick();
+            var jdbc=third.getBean(org.springframework.jdbc.core.JdbcTemplate.class);
+            assertThat(jdbc.queryForObject("SELECT report::text FROM battle_report WHERE battle_id=? AND user_id=?",String.class,id,user)).isEqualTo(report);
+            assertThat(jdbc.queryForObject("SELECT (state->>'kills')::bigint FROM player_state WHERE user_id=?",Long.class,user)).isEqualTo(57);
         }
     }
 

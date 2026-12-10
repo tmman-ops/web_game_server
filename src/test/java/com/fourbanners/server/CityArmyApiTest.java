@@ -21,6 +21,66 @@ import com.fourbanners.server.world.CityArmyService;
 class CityArmyApiTest extends IntegrationTestBase {
     @Autowired CityArmyService armies;
     @Autowired ObjectMapper mapper;
+    @Autowired com.fourbanners.server.battle.BattleService battles;
+
+    @Test
+    void waitingArmyDefendsAndCancelsItsFutureDeparture() throws Exception {
+        ApiClient c=player("waiting");var me=c.get("/api/me").body();
+        long user=me.at("/player/id").asLong();String home=me.at("/lands/0/cityId").asText();
+        var waiting=movingArmy(user,home,clock.instant().plusSeconds(120));
+        waiting.departsAt=clock.instant().plusSeconds(60);
+        waiting.countryId=me.at("/player/countryId").asText();waiting.type="CAVALRY";waiting.name="Waiting";
+        waiting.slots=List.of(new CityArmy.Slot(1,100));waiting.food=100;waiting.attack=50;waiting.speed=50;
+        var enemy=movingArmy(user,home,clock.instant());enemy.arrivesAt=null;enemy.departsAt=null;enemy.destinationCityId=null;
+        enemy.countryId="enemy";enemy.type="INFANTRY";enemy.name="Invader";enemy.food=100;enemy.attack=50;enemy.speed=50;
+        enemy.slots=List.of(new CityArmy.Slot(1,100));
+        for(var a:List.of(waiting,enemy)) jdbc.update("INSERT INTO army(id,user_id,leader_id,city_id,state) VALUES (?::uuid,?,?,?,?::jsonb)",a.id,user,a.leaderId,home,mapper.writeValueAsString(a));
+        battles.startIfNeeded(home);
+        assertThat(battles.latest(home).roster()).extracting(a->a.id).contains(waiting.id);
+        var saved=armies.own(user).stream().filter(a->a.id.equals(waiting.id)).findFirst().orElseThrow();
+        assertThat(saved.destinationCityId).isNull();assertThat(saved.departsAt).isNull();assertThat(saved.arrivesAt).isNull();
+    }
+
+    @Test
+    void coordinatedAttackIsAtomicAndFasterArmiesWaitAtHome() throws Exception {
+        ApiClient c=player("batch");var me=c.get("/api/me").body();
+        long user=me.at("/player/id").asLong();String home=me.at("/lands/0/cityId").asText();
+        String target=null;
+        for (var r:c.get("/api/world").body().get("routes")) {
+            if(r.get("from").asText().equals(home)) {target=r.get("to").asText();break;}
+            if(r.get("to").asText().equals(home)) {target=r.get("from").asText();break;}
+        }
+        var slow=movingArmy(user,home,clock.instant());var fast=movingArmy(user,home,clock.instant());
+        for(var a:List.of(slow,fast)) {
+            a.arrivesAt=null;a.departsAt=null;a.destinationCityId=null;
+            a.countryId=me.at("/player/countryId").asText();a.type=a==slow?"INFANTRY":"CAVALRY";
+            a.slots=List.of(new CityArmy.Slot(1,100));
+            jdbc.update("INSERT INTO army(id,user_id,leader_id,city_id,state) VALUES (?::uuid,?,?,?,?::jsonb)",a.id,user,a.leaderId,home,mapper.writeValueAsString(a));
+        }
+        var request=Map.of("armyIds",List.of(slow.id,fast.id),"cityId",target);
+        var preview=c.post("/api/armies/attack-plan",request);
+        assertThat(preview.status()).isEqualTo(200);
+        assertThat(armies.own(user)).allSatisfy(a->assertThat(a.arrivesAt).isNull());
+        assertThat(c.post("/api/armies/attack-batch",Map.of("armyIds",List.of(slow.id,UUID.randomUUID().toString()),"cityId",target)).status()).isEqualTo(404);
+        assertThat(armies.own(user)).allSatisfy(a->assertThat(a.arrivesAt).isNull());
+        assertThat(player("batchOther").post("/api/armies/attack-batch",request).status()).isEqualTo(404);
+        var submitted=c.post("/api/armies/attack-batch",request);
+        assertThat(submitted.status()).isEqualTo(200);
+        assertThat(submitted.body()).isEqualTo(preview.body());
+        assertThat(submitted.body().at("/arrivesAt").asText()).isEqualTo(clock.instant().plusSeconds(120).toString());
+        assertThat(submitted.body().at("/departures/0/departsAt").asText()).isEqualTo(clock.instant().toString());
+        assertThat(submitted.body().at("/departures/1/departsAt").asText()).isEqualTo(clock.instant().plusSeconds(60).toString());
+        assertThat(armies.city(home).armies()).extracting(a->a.id).contains(fast.id).doesNotContain(slow.id);
+        assertThat(c.post("/api/armies/attack-batch",request).code()).isEqualTo("ARMY_MOVING");
+        clock.advance(Duration.ofSeconds(59));
+        assertThat(armies.city(home).armies()).extracting(a->a.id).contains(fast.id);
+        clock.advance(Duration.ofSeconds(1));
+        assertThat(armies.city(home).armies()).extracting(a->a.id).doesNotContain(fast.id,slow.id);
+        clock.advance(Duration.ofSeconds(59));
+        assertThat(armies.city(target).armies()).extracting(a->a.id).doesNotContain(fast.id,slow.id);
+        clock.advance(Duration.ofSeconds(1));
+        assertThat(armies.city(target).armies()).extracting(a->a.id).contains(fast.id,slow.id);
+    }
 
     @Test
     void chosenCountryAndStableNeutralDeployment() {
@@ -34,29 +94,36 @@ class CityArmyApiTest extends IntegrationTestBase {
         assertThat(c.post("/api/auth/register", Map.of("username", name, "password", PASSWORD,
                 "countryId", country)).status()).isEqualTo(200);
         assertThat(c.get("/api/me").body().at("/player/countryId").asText()).isEqualTo(country);
-        JsonNode city = null;
-        for (JsonNode candidate : world.get("cities")) {
-            if (candidate.get("countryId").isNull()) { city = candidate; break; }
-        }
-        String path = "/api/cities/" + city.get("id").asText() + "/battlefield";
-        JsonNode field = c.get(path).body();
-        assertThat(field.get("size").asInt()).isEqualTo(20);
-        assertThat(field.get("armies")).hasSize(10);
-        int normal = 0, elite = 0, command = 0, soldiers = 0;
-        HashSet<String> positions = new HashSet<>();
-        for (JsonNode army : field.get("armies")) {
-            switch (army.get("classification").asText()) {
-                case "NORMAL" -> normal++;
-                case "ELITE" -> elite++;
-                case "COMMAND" -> command++;
+        // multiplier %, total, regular tier, soldiers per regular slot, soldiers per command slot
+        for (int[] spec : new int[][] {{100,2000,1,30,100},{150,6000,2,100,200},{300,15000,3,250,500}}) {
+            JsonNode city = null;
+            for (JsonNode candidate : world.get("cities")) {
+                if (candidate.get("countryId").isNull() && candidate.get("multiplier").asDouble()*100==spec[0]) { city = candidate; break; }
             }
-            positions.add(army.get("x") + ":" + army.get("y"));
-            for (JsonNode slot : army.get("slots")) soldiers += slot.get("count").asInt();
+            assertThat(city).isNotNull();
+            assertThat(city.get("neutralSoldiers").asInt()).isEqualTo(spec[1]);
+            String path = "/api/cities/" + city.get("id").asText() + "/battlefield";
+            JsonNode field = c.get(path).body();
+            assertThat(field.get("size").asInt()).isEqualTo(20);
+            assertThat(field.get("armies")).hasSize(11);
+            int normal = 0, command = 0, soldiers = 0;
+            HashSet<String> positions = new HashSet<>();
+            for (JsonNode army : field.get("armies")) {
+                boolean leader = army.get("classification").asText().equals("COMMAND");
+                if (leader) command++; else { assertThat(army.get("classification").asText()).isEqualTo("NORMAL"); normal++; }
+                positions.add(army.get("x") + ":" + army.get("y"));
+                assertThat(army.get("slots")).hasSize(5);
+                for (JsonNode slot : army.get("slots")) {
+                    assertThat(slot.get("tier").asInt()).isEqualTo(spec[2]+(leader?1:0));
+                    assertThat(slot.get("count").asInt()).isEqualTo(leader?spec[4]:spec[3]);
+                    soldiers += slot.get("count").asInt();
+                }
+            }
+            assertThat(List.of(normal, command)).containsExactly(10, 1);
+            assertThat(soldiers).isEqualTo(spec[1]);
+            assertThat(positions).hasSize(11);
+            assertThat(c.get(path).body()).isEqualTo(field);
         }
-        assertThat(List.of(normal, elite, command)).containsExactly(6, 3, 1);
-        assertThat(soldiers).isEqualTo(city.get("neutralSoldiers").asInt());
-        assertThat(positions).hasSize(10);
-        assertThat(c.get(path).body()).isEqualTo(field);
     }
 
     @Test
@@ -150,6 +217,8 @@ class CityArmyApiTest extends IntegrationTestBase {
         army.destinationCityId = cityId;
         army.departsAt = arrivesAt.minusSeconds(1);
         army.arrivesAt = arrivesAt;
+        army.targetX = 0;
+        army.targetY = 0;
         return army;
     }
 }

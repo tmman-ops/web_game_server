@@ -14,6 +14,71 @@ class BattleEngineTest {
         return a;
     }
     static BattleEngine.Settings settings() { var s=new BattleEngine.Settings();s.defenderCountryId="defend";return s; }
+    @Test void reducedFoodCostPaysAllFiveSlotsAtExactFractionalBudget() {
+        for (double budget : new double[] {.05, .049}) {
+            var a=army("a","attack",9,1,1,1,1,1,1);a.food=budget;
+            var result=BattleEngine.step(BattleEngine.create(List.of(a,army("d","defend",10,1,1000)),settings()));
+            assertThat(result.frames().stream().filter(f->"ATTACK".equals(f.event().get("kind"))).count())
+                    .isEqualTo(budget==.05?5:4);
+            assertThat(result.state().armies.getFirst().food).isCloseTo(budget==.05?0:.009,within(1e-9));
+        }
+        var a=army("a","attack",9,1,100,100,100,100,100);a.food=5;
+        var result=BattleEngine.step(BattleEngine.create(List.of(a,army("d","defend",10,1,1000)),settings()));
+        assertThat(result.state().armies.getFirst().food).isZero();
+        assertThat(result.frames().stream().filter(f->"ATTACK".equals(f.event().get("kind"))).count()).isEqualTo(5);
+    }
+    @Test void movementRangeAndSpeedOrderingUseTheAuthoritativeEngine() {
+        for(var type:List.of("INFANTRY","CAVALRY","ARCHER")) {
+            var a=army("a","attack",0,1,100);a.type=type;
+            var d=army("d","defend",19,1,1000);
+            var result=BattleEngine.step(BattleEngine.create(List.of(a,d),settings()));
+            assertThat(result.state().armies.getFirst().x).isEqualTo(type.equals("CAVALRY")?6:3);
+        }
+        var a=army("a","attack",10,1,100);a.type="ARCHER";
+        var d=army("d","defend",12,1,1000);
+        var result=BattleEngine.step(BattleEngine.create(List.of(a,d),settings()));
+        assertThat(result.frames()).noneMatch(f->"MOVE".equals(f.event().get("kind")));
+        assertThat(result.state().armies.getLast().slots.getFirst().count()).isEqualTo(980);
+        a.type="INFANTRY";a.y=9;d.x=11;
+        result=BattleEngine.step(BattleEngine.create(List.of(a,d),settings()));
+        var move=result.frames().stream().filter(f->"MOVE".equals(f.event().get("kind"))).findFirst().orElseThrow();
+        assertThat((List<?>)move.event().get("path")).hasSize(2);
+        var one=army("a","attack",0,1,1);var two=army("b","attack",0,1,1);two.speed=one.speed;
+        d.x=19;d.y=19;
+        var state=BattleEngine.create(List.of(two,d,one),settings());
+        for(int i=0;i<3;i++)state=BattleEngine.step(state).state();
+        assertThat(state.log.stream().filter(e->"TURN_START".equals(e.get("kind"))).map(e->e.get("armyId"))).containsExactly("a","b","d");
+    }
+    @Test void countersAndTierHpApplyToActualKills() {
+        for(var pair:List.of(List.of("INFANTRY","ARCHER"),List.of("ARCHER","CAVALRY"),List.of("CAVALRY","INFANTRY"))) {
+            var a=army("a","attack",9,3,100);a.attack=60;a.type=pair.getFirst();
+            var d=army("d","defend",10,4,1000);d.type=pair.getLast();
+            var state=BattleEngine.step(BattleEngine.create(List.of(a,d),settings())).state();
+            assertThat(state.armies.getLast().slots.getFirst().count()).isEqualTo(968); // floor(100×9×1.2×1.5/50)=32
+            a.type=pair.getLast();d.type=pair.getFirst();
+            state=BattleEngine.step(BattleEngine.create(List.of(a,d),settings())).state();
+            assertThat(state.armies.getLast().slots.getFirst().count()).isEqualTo(979);
+        }
+    }
+    @Test void unaffordableSlotDoesNotPreventCheaperSlotOrCauseRetaliation() {
+        var a=army("a","attack",9,1,100,20);a.food=45;
+        var d=army("d","defend",10,1,1000);var cfg=settings();cfg.foodPerSoldier=2;
+        var result=BattleEngine.step(BattleEngine.create(List.of(a,d),cfg));
+        assertThat(result.state().log.stream().filter(e->"ATTACK".equals(e.get("kind"))).map(e->e.get("slotIndex"))).containsExactly(1);
+        assertThat(result.state().armies.getFirst().food).isEqualTo(5);
+        assertThat(BattleEngine.total(result.state().armies.getFirst())).isEqualTo(120);
+        assertThat(BattleEngine.total(result.state().armies.getLast())).isEqualTo(996);
+    }
+    @Test void blockedReinforcementWaitsAndFoodlessArmyCanStillBeKilled() {
+        var a=army("a","attack",0,1,10);a.food=0;
+        var d=army("d","defend",1,1,1000);
+        var s=BattleEngine.create(List.of(a,d),settings());s.pending.add(army("blocked","attack",1,1,10));
+        s=BattleEngine.step(s).state();assertThat(s.pending).hasSize(1);
+        s=BattleEngine.step(s).state();
+        assertThat(s.outcome.winner()).isEqualTo("DEFENDER");
+        assertThat(s.armies).extracting(v->v.id).containsExactly("d");
+        assertThat(s.pending).hasSize(1);
+    }
     @Test void attackingTierAndSlotCountsDetermineDamageWithoutSpill() {
         var a=army("a","attack",9,1,1,50,100,200,300);
         var d=army("d","defend",10,1,8,1000);
@@ -21,9 +86,11 @@ class BattleEngineTest {
         var result=BattleEngine.step(before);
         var attacks=result.state().log.stream().filter(e->e.get("kind").equals("ATTACK")).toList();
         assertThat(attacks).extracting(e->e.get("kills")).containsExactly(0L,8L,20L,40L,60L);
+        assertThat(attacks).extracting(e->e.get("slotIndex")).containsExactly(0,1,2,3,4);
+        assertThat(attacks).extracting(e->e.get("targetSlotIndex")).containsExactly(0,0,1,1,1);
         assertThat(result.state().armies.stream().filter(v->v.id.equals("d")).findFirst().orElseThrow().slots)
-                .containsExactly(new CityArmy.Slot(1,880));
-        assertThat(result.state().armies.stream().filter(v->v.id.equals("a")).findFirst().orElseThrow().food).isEqualTo(999349);
+                .containsExactly(new CityArmy.Slot(1,0),new CityArmy.Slot(1,880));
+        assertThat(result.state().armies.stream().filter(v->v.id.equals("a")).findFirst().orElseThrow().food).isCloseTo(999993.49,within(.000001));
         assertThat(before.armies.getFirst().slots.getFirst().count()).isEqualTo(8);
         a.slots=List.of(new CityArmy.Slot(4,100));
         var tier4=BattleEngine.step(BattleEngine.create(List.of(a,army("d","defend",10,1,1000)),settings()));

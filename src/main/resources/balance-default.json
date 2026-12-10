@@ -20,22 +20,22 @@
   },
   "units": {
     "INFANTRY": { "tiers": [
-      { "money": 0, "wood": 3,  "iron": 2,  "food": 5 },
-      { "money": 0, "wood": 12, "iron": 10, "food": 18 },
-      { "money": 0, "wood": 20, "iron": 20, "food": 30 },
-      { "money": 0, "wood": 64, "iron": 72, "food": 96 }
+      { "money": 0, "wood": 0.6, "iron": 0.4, "food": 1 },
+      { "money": 0, "wood": 2.4, "iron": 2, "food": 3.6 },
+      { "money": 0, "wood": 4, "iron": 4, "food": 6 },
+      { "money": 0, "wood": 12.8, "iron": 14.4, "food": 19.2 }
     ] },
     "CAVALRY": { "tiers": [
-      { "money": 0, "wood": 4,  "iron": 4,  "food": 8 },
-      { "money": 0, "wood": 16, "iron": 18, "food": 28 },
-      { "money": 0, "wood": 26, "iron": 32, "food": 44 },
-      { "money": 0, "wood": 80, "iron": 104, "food": 136 }
+      { "money": 0, "wood": 0.8, "iron": 0.8, "food": 1.6 },
+      { "money": 0, "wood": 3.2, "iron": 3.6, "food": 5.6 },
+      { "money": 0, "wood": 5.2, "iron": 6.4, "food": 8.8 },
+      { "money": 0, "wood": 16, "iron": 20.8, "food": 27.2 }
     ] },
     "ARCHER": { "tiers": [
-      { "money": 0, "wood": 6,  "iron": 1,  "food": 4 },
-      { "money": 0, "wood": 22, "iron": 6,  "food": 16 },
-      { "money": 0, "wood": 36, "iron": 14, "food": 26 },
-      { "money": 0, "wood": 112, "iron": 48, "food": 80 }
+      { "money": 0, "wood": 1.2, "iron": 0.2, "food": 0.8 },
+      { "money": 0, "wood": 4.4, "iron": 1.2, "food": 3.2 },
+      { "money": 0, "wood": 7.2, "iron": 2.8, "food": 5.2 },
+      { "money": 0, "wood": 22.4, "iron": 9.6, "food": 16 }
     ] }
   },
   "starter": {

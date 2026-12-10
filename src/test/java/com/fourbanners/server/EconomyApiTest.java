@@ -518,9 +518,7 @@ class EconomyApiTest extends IntegrationTestBase {
         long recruitCost = catalog.get("recruitCost").asLong();
         long cooldown = catalog.get("recruitCooldownSeconds").asLong();
 
-        assertThat(c.post("/api/leaders/recruit", Map.of("cityId", otherFriendly)).code()).isEqualTo("NO_LAND_IN_CITY");
-
-        ApiClient.Response r1 = c.post("/api/leaders/recruit", Map.of("cityId", home));
+        ApiClient.Response r1 = c.post("/api/leaders/recruit", Map.of("cityId", otherFriendly));
         assertThat(r1.status()).isEqualTo(200);
         JsonNode m1 = r1.body();
         assertThat(m1.get("leaders").size()).isEqualTo(1);
@@ -629,16 +627,16 @@ class EconomyApiTest extends IntegrationTestBase {
 
         JsonNode after = c.post(path, Map.of("type", "INFANTRY", "tier", 1, "count", 10)).body();
         assertThat(after.at("/lands/0/soldiers").size()).isZero();
-        assertThat(before.at("/lands/0/wood").asLong() - after.at("/lands/0/wood").asLong()).isEqualTo(30);
-        assertThat(before.at("/lands/0/iron").asLong() - after.at("/lands/0/iron").asLong()).isEqualTo(20);
-        assertThat(before.at("/lands/0/food").asLong() - after.at("/lands/0/food").asLong()).isEqualTo(50);
+        assertThat(before.at("/lands/0/wood").asLong() - after.at("/lands/0/wood").asLong()).isEqualTo(6);
+        assertThat(before.at("/lands/0/iron").asLong() - after.at("/lands/0/iron").asLong()).isEqualTo(4);
+        assertThat(before.at("/lands/0/food").asLong() - after.at("/lands/0/food").asLong()).isEqualTo(10);
         JsonNode job = after.at("/jobs/0");
         assertThat(job.get("kind").asText()).isEqualTo("TRAIN");
         assertThat(job.get("type").asText()).isEqualTo("INFANTRY");
         assertThat(job.get("tier").asInt()).isEqualTo(1);
         assertThat(job.get("count").asInt()).isEqualTo(10);
         assertThat(job.get("slot").isNull()).isTrue();
-        assertThat(job.get("wood").asLong()).isEqualTo(30);
+        assertThat(job.get("wood").asLong()).isEqualTo(6);
         assertThat(Instant.parse(job.get("startedAt").asText())).isEqualTo(t0);
         assertThat(Instant.parse(job.get("finishesAt").asText())).isEqualTo(t0.plusSeconds(10));
 
@@ -701,11 +699,23 @@ class EconomyApiTest extends IntegrationTestBase {
 
     private static void assertCharged(JsonNode before, JsonNode after, JsonNode cost, long factor) {
         assertThat(before.at("/player/money").asLong() - after.at("/player/money").asLong())
-                .as("money").isEqualTo(cost.get("money").asLong() * factor);
+                .as("money").isEqualTo((long)Math.ceil(cost.get("money").asDouble() * factor - 1e-9));
         for (String r : List.of("wood", "iron", "food")) {
             assertThat(before.at("/lands/0/" + r).asLong() - after.at("/lands/0/" + r).asLong())
-                    .as(r).isEqualTo(cost.get(r).asLong() * factor);
+                    .as(r).isEqualTo((long)Math.ceil(cost.get(r).asDouble() * factor - 1e-9));
         }
+    }
+
+    @Test void fractionalTrainingCostRoundsOnceForTheBatch() {
+        var c=player("fractional");String land=landId(me(c));
+        assertThat(build(c,land,2,"INFANTRY_BARRACKS").status()).isEqualTo(200);
+        var before=waitForJobs(c);
+        var response=c.post("/api/lands/"+land+"/train",Map.of("type","INFANTRY","tier",1,"count",3));
+        assertThat(response.status()).isEqualTo(200);
+        var after=response.body();
+        assertThat(before.at("/lands/0/wood").asLong()-after.at("/lands/0/wood").asLong()).isEqualTo(2);
+        assertThat(before.at("/lands/0/iron").asLong()-after.at("/lands/0/iron").asLong()).isEqualTo(2);
+        assertThat(before.at("/lands/0/food").asLong()-after.at("/lands/0/food").asLong()).isEqualTo(3);
     }
 
     private static List<String> invented(JsonNode me, int land) {

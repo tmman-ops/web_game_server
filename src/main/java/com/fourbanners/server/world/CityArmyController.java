@@ -17,6 +17,15 @@ public class CityArmyController {
     public record Destination(String cityId) { }
     public record Disband(String landId) { }
 
+    @PostMapping("/api/armies/attack-plan")
+    CityArmyService.AttackPlan plan(@AuthenticationPrincipal GamePrincipal p, @RequestBody CityArmyService.AttackRequest body) {
+        return armies.planAttack(p.userId(),body,false);
+    }
+    @PostMapping("/api/armies/attack-batch")
+    CityArmyService.AttackPlan batch(@AuthenticationPrincipal GamePrincipal p, @RequestBody CityArmyService.AttackRequest body) {
+        return armies.planAttack(p.userId(),body,true);
+    }
+
     @GetMapping("/api/cities/{cityId}/battlefield")
     CityArmyService.Battlefield city(@PathVariable String cityId) { return armies.city(cityId); }
     @GetMapping("/api/armies")

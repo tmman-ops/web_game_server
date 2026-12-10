@@ -9,6 +9,6 @@ import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 public class BattleScheduler {
     private final BattleService battles;
     public BattleScheduler(BattleService battles) { this.battles=battles; }
-    @Scheduled(fixedDelay=250)
+    @Scheduled(fixedDelay=250,scheduler="battleClock")
     public void scan() { battles.tick(); }
 }

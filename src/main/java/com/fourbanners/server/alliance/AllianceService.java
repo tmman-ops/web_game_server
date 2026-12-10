@@ -1,0 +1,130 @@
+package com.fourbanners.server.alliance;
+
+import java.time.*;
+import java.sql.Timestamp;
+import java.util.*;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+import com.fourbanners.server.api.ApiException;
+import com.fourbanners.server.world.*;
+
+/** Country-scoped membership and advisory objectives. No human army is commanded here. */
+@Service
+public class AllianceService {
+    public record Group(long id, String name, String countryId, long leaderId, long kills, int level, int capacity, int members) { }
+    public record Member(long userId, String username, boolean bot, int armies, long soldiers, long reserves) { }
+    public record Order(long id, long allianceId, String kind, String cityId, Instant arriveAt, int priority, String status, String reason) { }
+    public record Response(long userId, String username, String status, String reason, int committed, int available, double score) { }
+    public record Assignment(String armyId, long userId, String status, String reason) { }
+    public record Detail(Group alliance, List<Member> members, Order order, List<Response> responses, List<Assignment> assignments) { }
+    public record Request(String kind, String cityId, Instant arriveAt, int priority) { }
+    private final JdbcTemplate jdbc;
+    private final CityArmyService armies;
+    private final WorldService world;
+    private final Clock clock;
+    public AllianceService(JdbcTemplate jdbc, CityArmyService armies, WorldService world, Clock clock) {
+        this.jdbc=jdbc; this.armies=armies; this.world=world; this.clock=clock;
+    }
+    public String country(long user) {
+        var rows=jdbc.queryForList("SELECT country_id FROM player_state WHERE user_id=?",String.class,user);
+        if(rows.isEmpty()) throw ApiException.notFound("PLAYER_NOT_FOUND","Player not found.");
+        return rows.getFirst();
+    }
+    public Long membership(long user) {
+        var rows=jdbc.queryForList("SELECT alliance_id FROM alliance_member WHERE user_id=?",Long.class,user);
+        return rows.isEmpty()?null:rows.getFirst();
+    }
+    public List<Group> list(long user) {
+        return groups("WHERE a.country_id=?",country(user));
+    }
+    public List<Group> all() { return groups(""); }
+    private List<Group> groups(String where,Object... arg) {
+        return jdbc.query("SELECT a.*, (SELECT count(*) FROM alliance_member m WHERE m.alliance_id=a.id) AS members FROM alliance a "+where+" ORDER BY a.id",
+                (r,i)->new Group(r.getLong("id"),r.getString("name"),r.getString("country_id"),r.getLong("leader_id"),r.getLong("kills"),
+                        1+(int)Math.min(8,r.getLong("kills")/1000),20+(int)Math.min(8,r.getLong("kills")/1000)*10,r.getInt("members")),arg);
+    }
+    public Group group(long id) {
+        var rows=groups("WHERE a.id=?",id);
+        if(rows.isEmpty()) throw ApiException.notFound("ALLIANCE_NOT_FOUND","Alliance not found.");
+        return rows.getFirst();
+    }
+    public Detail detail(long user,long id) {
+        Group g=group(id);
+        if(!g.countryId().equals(country(user))) throw ApiException.conflict("OTHER_COUNTRY","Choose an alliance in your country.");
+        return detail(g,Objects.equals(membership(user),id));
+    }
+    public Detail adminDetail(long id) { return detail(group(id),true); }
+    private Detail detail(Group g,boolean includeOrders) {
+        long id=g.id();
+        var members=jdbc.query("SELECT u.id,u.username,u.is_bot,"
+                +"(SELECT count(*) FROM army a WHERE a.user_id=u.id) AS armies,"
+                +"(SELECT coalesce(sum((s->>'count')::bigint),0) FROM army a, jsonb_array_elements(a.state->'slots') s WHERE a.user_id=u.id) AS soldiers,"
+                +"(SELECT coalesce(sum((s->>'count')::bigint),0) FROM player_state p, jsonb_array_elements(p.state->'lands') l, jsonb_array_elements(l->'soldiers') s WHERE p.user_id=u.id) AS reserves "
+                +"FROM alliance_member m JOIN game_user u ON u.id=m.user_id WHERE m.alliance_id=? ORDER BY u.id",
+                (r,i)->new Member(r.getLong("id"),r.getString("username"),r.getBoolean("is_bot"),r.getInt("armies"),r.getLong("soldiers"),r.getLong("reserves")),id);
+        Order o=latest(id);
+        // Orders/intent are shared within an alliance, not with unrelated players.
+        if(!includeOrders) return new Detail(g,members,null,List.of(),List.of());
+        var responses=o==null?List.<Response>of():jdbc.query("SELECT r.*,u.username FROM alliance_response r JOIN game_user u ON u.id=r.user_id WHERE order_id=? ORDER BY user_id",
+                (r,i)->new Response(r.getLong("user_id"),r.getString("username"),r.getString("status"),r.getString("reason"),r.getInt("committed"),r.getInt("available"),r.getDouble("score")),o.id());
+        var assignments=o==null?List.<Assignment>of():jdbc.query("SELECT * FROM alliance_assignment WHERE order_id=? ORDER BY id",
+                (r,i)->new Assignment(r.getString("army_id"),r.getLong("user_id"),r.getString("status"),r.getString("reason")),o.id());
+        return new Detail(g,members,o,responses,assignments);
+    }
+    @Transactional public Group create(long user,String name) {
+        armies.lockCommands();
+        if(name==null || name.strip().isEmpty() || name.strip().length()>48) throw ApiException.badRequest("INVALID_NAME","Use an alliance name of 1–48 characters.");
+        if(membership(user)!=null) throw ApiException.conflict("ALREADY_JOINED","Leave your existing alliance first.");
+        long id=jdbc.queryForObject("INSERT INTO alliance(name,country_id,leader_id,next_plan_at) VALUES (?,?,?,?) RETURNING id",Long.class,name.strip(),country(user),user,Timestamp.from(clock.instant()));
+        jdbc.update("INSERT INTO alliance_member(user_id,alliance_id) VALUES (?,?)",user,id);
+        return group(id);
+    }
+    @Transactional public void join(long user,long id) {
+        armies.lockCommands(); Group g=group(id);
+        if(!country(user).equals(g.countryId())) throw ApiException.conflict("OTHER_COUNTRY","Alliance members must belong to the same country.");
+        if(membership(user)!=null) throw ApiException.conflict("ALREADY_JOINED","Leave your existing alliance first.");
+        if(g.members()>=g.capacity()) throw ApiException.conflict("ALLIANCE_FULL","This alliance has reached its member limit.");
+        jdbc.update("INSERT INTO alliance_member(user_id,alliance_id) VALUES (?,?)",user,id);
+    }
+    @Transactional public void leave(long user) {
+        armies.lockCommands(); Long id=membership(user); if(id==null)return;
+        Group g=group(id);
+        if(g.leaderId()==user && g.members()>1) throw ApiException.conflict("TRANSFER_LEADERSHIP","Transfer leadership before leaving.");
+        jdbc.update("UPDATE alliance_assignment SET status='CANCELLED',reason='Member left; existing travel continues.' WHERE user_id=? AND status IN ('PLANNED','MOVING')",user);
+        jdbc.update("DELETE FROM alliance_member WHERE user_id=?",user);
+        if(g.members()==1) jdbc.update("DELETE FROM alliance WHERE id=?",id);
+    }
+    @Transactional public void transfer(long user,long id,long successor) {
+        armies.lockCommands(); requireLeader(user,id);
+        if(!Objects.equals(membership(successor),id)) throw ApiException.conflict("NOT_A_MEMBER","Choose an alliance member.");
+        jdbc.update("UPDATE alliance SET leader_id=? WHERE id=?",successor,id);
+    }
+    private void requireLeader(long user,long id) {
+        if(group(id).leaderId()!=user) throw ApiException.conflict("LEADER_ONLY","Only the alliance leader can issue or cancel objectives.");
+    }
+    @Transactional public Order issue(long user,long id,Request request) {
+        armies.lockCommands(); requireLeader(user,id);
+        if(request==null || !List.of("ASSEMBLE","ATTACK","DEFEND").contains(request.kind()==null?"":request.kind())
+                || request.priority()<1 || request.priority()>5 || request.arriveAt()==null
+                || !request.arriveAt().isAfter(clock.instant().plusSeconds(10)) || request.arriveAt().isAfter(clock.instant().plus(Duration.ofDays(1))))
+            throw ApiException.badRequest("INVALID_ORDER","Choose an objective, priority 1–5, and arrival between 10 seconds and 24 hours from now.");
+        var city=world.city(request.cityId());
+        if(city==null)throw ApiException.notFound("CITY_NOT_FOUND","City not found.");
+        boolean friendly=group(id).countryId().equals(city.countryId());
+        if(friendly==request.kind().equals("ATTACK")) throw ApiException.conflict("INVALID_TARGET","Attack non-friendly cities; assemble and defend friendly cities.");
+        cancel(user,id);
+        jdbc.update("INSERT INTO alliance_order(alliance_id,kind,city_id,arrive_at,priority,reason,created_at,next_review_at) VALUES (?,?,?,?,?,?,?,?)",
+                id,request.kind(),request.cityId(),Timestamp.from(request.arriveAt()),request.priority(),"Leader objective; AI members assess readiness independently.",Timestamp.from(clock.instant()),Timestamp.from(clock.instant()));
+        return latest(id);
+    }
+    @Transactional public void cancel(long user,long id) {
+        armies.lockCommands(); requireLeader(user,id);
+        jdbc.update("UPDATE alliance_assignment SET status='CANCELLED',reason='Order cancelled; existing travel continues.' WHERE order_id IN (SELECT id FROM alliance_order WHERE alliance_id=? AND status='ACTIVE') AND status IN ('PLANNED','MOVING')",id);
+        jdbc.update("UPDATE alliance_order SET status='CANCELLED' WHERE alliance_id=? AND status='ACTIVE'",id);
+    }
+    public Order latest(long id) {
+        var rows=jdbc.query("SELECT * FROM alliance_order WHERE alliance_id=? ORDER BY id DESC LIMIT 1",(r,i)->new Order(r.getLong("id"),id,r.getString("kind"),r.getString("city_id"),r.getTimestamp("arrive_at").toInstant(),r.getInt("priority"),r.getString("status"),r.getString("reason")),id);
+        return rows.isEmpty()?null:rows.getFirst();
+    }
+}

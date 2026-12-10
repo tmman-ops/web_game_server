@@ -14,7 +14,7 @@ public final class BattleEngine {
         public String defenderCountryId;
         public double[] tierAttack = {4, 6, 9, 13};
         public double[] tierHp = {20, 28, 38, 50};
-        public double foodPerSoldier = 1, counterBonus = .5, attackBaseline = 50;
+        public double foodPerSoldier = .01, counterBonus = .5, attackBaseline = 50;
         public int maxRounds = 100;
         public Map<String, Integer> movement = Map.of("INFANTRY", 3, "CAVALRY", 6, "ARCHER", 3);
         public Map<String, Integer> range = Map.of("INFANTRY", 1, "CAVALRY", 1, "ARCHER", 2);
@@ -38,8 +38,8 @@ public final class BattleEngine {
         State s = new State(); s.settings = copy(settings, Settings.class);
         s.armies = new ArrayList<>(armies.stream().map(a -> copy(a, CityArmy.class)).toList());
         validate(s);
-        s.armies.forEach(a -> { a.slots.removeIf(slot -> slot.count() == 0); a.side = side(a, s); });
-        s.armies.removeIf(a -> a.slots.isEmpty());
+        s.armies.forEach(a -> a.side = side(a, s));
+        s.armies.removeIf(a -> total(a) == 0);
         return s;
     }
 
@@ -83,10 +83,8 @@ public final class BattleEngine {
     /** Advance exactly one leader turn; frames capture each slot separately for both viewers. */
     public static Step step(State input) {
         State s = copy(input, State.class);
-        s.armies.forEach(a -> a.slots.removeIf(slot -> slot.count() == 0));
-        s.armies.removeIf(a -> a.slots.isEmpty());
-        s.pending.forEach(a -> a.slots.removeIf(slot -> slot.count() == 0));
-        s.pending.removeIf(a -> a.slots.isEmpty());
+        s.armies.removeIf(a -> total(a) == 0);
+        s.pending.removeIf(a -> total(a) == 0);
         s.turnQueue.removeIf(id -> s.armies.stream().noneMatch(a -> a.id.equals(id)));
         List<Frame> frames = new ArrayList<>();
         if (s.outcome != null) return new Step(s, frames);
@@ -120,7 +118,7 @@ public final class BattleEngine {
 
     private static void turn(State s, List<Frame> frames, CityArmy a) {
         emit(s, frames, "TURN_START", "armyId", a.id);
-        if (!a.foodDepleted && a.slots.stream().noneMatch(slot -> slot.count() * s.settings.foodPerSoldier <= a.food)) {
+        if (!a.foodDepleted && a.slots.stream().noneMatch(slot -> slot.count() > 0 && slot.count() * s.settings.foodPerSoldier <= a.food + 1e-9)) {
             a.foodDepleted = true; emit(s, frames, "FOOD_DEPLETED", "armyId", a.id);
         }
         if (a.foodDepleted) {
@@ -132,28 +130,31 @@ public final class BattleEngine {
         if (target != null && distance(a.x, a.y, target.x, target.y) > range) move(s, frames, a, path(s, a, target));
         for (int i = 0; i < a.slots.size(); i++) {
             var slot = a.slots.get(i);
+            if (slot.count() == 0) continue;
             CityArmy enemy = nearest(s, a, range);
             if (enemy == null) { if (i == 0) emit(s, frames, "NO_TARGET", "armyId", a.id); break; }
             double food = slot.count() * s.settings.foodPerSoldier;
-            if (food > a.food) {
+            if (food > a.food + 1e-9) {
                 emit(s, frames, "SLOT_NO_FOOD", "armyId", a.id, "slotIndex", i, "tier", slot.tier(),
                         "soldiers", slot.count(), "foodNeeded", food, "foodLeft", a.food); continue;
             }
-            a.food -= food;
-            var front = enemy.slots.getFirst();
+            a.food = Math.max(0, a.food - food);
+            int targetSlot = 0;
+            while (enemy.slots.get(targetSlot).count() == 0) targetSlot++;
+            var front = enemy.slots.get(targetSlot);
             boolean counter = Map.of("INFANTRY", "ARCHER", "ARCHER", "CAVALRY", "CAVALRY", "INFANTRY").get(a.type).equals(enemy.type);
             double damage = slot.count() * s.settings.tierAttack[slot.tier() - 1] * a.attack / s.settings.attackBaseline
                     * (counter ? 1 + s.settings.counterBonus : 1);
             long kills = Math.min(front.count(), (long) Math.floor(damage / s.settings.tierHp[front.tier() - 1] + 1e-9));
-            enemy.slots.set(0, new CityArmy.Slot(front.tier(), front.count() - kills));
+            enemy.slots.set(targetSlot, new CityArmy.Slot(front.tier(), front.count() - kills));
             emit(s, frames, "ATTACK", "armyId", a.id, "troopType", a.type, "slotIndex", i, "tier", slot.tier(),
-                    "soldiers", slot.count(), "targetId", enemy.id, "targetType", enemy.type, "targetTier", front.tier(),
+                    "soldiers", slot.count(), "targetId", enemy.id, "targetType", enemy.type, "targetTier", front.tier(), "targetSlotIndex", targetSlot,
                     "from", new Cell(a.x, a.y), "to", new Cell(enemy.x, enemy.y), "distance", distance(a.x,a.y,enemy.x,enemy.y),
                     "counter", counter, "damage", damage, "kills", kills, "foodSpent", food);
             if (front.count() == kills) {
-                enemy.slots.removeFirst(); emit(s, frames, "SLOT_DESTROYED", "armyId", enemy.id, "tier", front.tier());
+                emit(s, frames, "SLOT_DESTROYED", "armyId", enemy.id, "tier", front.tier(), "slotIndex", targetSlot);
             }
-            if (enemy.slots.isEmpty()) {
+            if (total(enemy) == 0) {
                 s.armies.remove(enemy); emit(s, frames, "ARMY_DESTROYED", "armyId", enemy.id);
                 if (finishElimination(s, frames)) return;
             }

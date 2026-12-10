@@ -1,0 +1,193 @@
+package com.fourbanners.server.ai;
+
+import java.time.*;
+import java.sql.Timestamp;
+import java.util.*;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fourbanners.server.alliance.AllianceService;
+import com.fourbanners.server.api.ApiException;
+import com.fourbanners.server.balance.BalanceService;
+import com.fourbanners.server.world.*;
+
+/** Rules-based cooperation. Reads public military state, never opponents' economy or private orders. */
+@Service
+public class AllianceAiService {
+    public static final int MIN_SOLDIERS = 500;
+    private final JdbcTemplate jdbc;
+    private final AllianceService alliances;
+    private final CityArmyService armies;
+    private final WorldService world;
+    private final BalanceService balances;
+    private final ObjectMapper mapper;
+    private final Clock clock;
+    private final TransactionTemplate nested;
+    public AllianceAiService(JdbcTemplate jdbc,AllianceService alliances,CityArmyService armies,WorldService world,
+                             BalanceService balances,ObjectMapper mapper,Clock clock,PlatformTransactionManager tm) {
+        this.jdbc=jdbc;this.alliances=alliances;this.armies=armies;this.world=world;this.balances=balances;this.mapper=mapper;this.clock=clock;
+        nested=new TransactionTemplate(tm);nested.setPropagationBehavior(TransactionDefinition.PROPAGATION_NESTED);
+    }
+    /** A short deterministic tick executes durable assignments; strategic target selection has a 30-minute deadline. */
+    @Transactional(timeout=5) public void tick() {
+        jdbc.execute("SET LOCAL lock_timeout = '500ms'");
+        balances.current(); // Match economy/admin lock ordering before the shared army lock.
+        armies.lockCommands(); armies.settleArrivals();
+        for(long bot:jdbc.queryForList("SELECT b.user_id FROM ai_bot b WHERE NOT EXISTS(SELECT 1 FROM alliance_member m WHERE m.user_id=b.user_id) ORDER BY b.ordinal",Long.class)) {
+            var existing=alliances.list(bot).stream().filter(g->g.members()<g.capacity()).findFirst();
+            if(existing.isPresent())alliances.join(bot,existing.get().id());
+            else alliances.create(bot,"Vanguard · "+alliances.country(bot));
+        }
+        for(long id:jdbc.queryForList("SELECT id FROM alliance ORDER BY id",Long.class)) {
+            var group=alliances.group(id); var order=alliances.latest(id);
+            if(order!=null && order.status().equals("ACTIVE")) {
+                var target=world.city(order.cityId());
+                boolean friendly=group.countryId().equals(target.countryId());
+                if((order.kind().equals("ATTACK") && friendly) || (!order.kind().equals("ATTACK") && !friendly)) {
+                    end(order, friendly?"COMPLETED":"INVALIDATED","Target ownership changed; existing travel continues.");
+                    continue;
+                }
+                if(clock.instant().isAfter(order.arriveAt().plusSeconds(30)) && !target.battleActive()) {
+                    end(order,"EXPIRED","Arrival window ended; existing travel and combat continue.");continue;
+                }
+                Instant review=jdbc.queryForObject("SELECT next_review_at FROM alliance_order WHERE id=?",Timestamp.class,order.id()).toInstant();
+                if(!clock.instant().isBefore(review) && clock.instant().isBefore(order.arriveAt())) {
+                    assess(group,order);
+                    jdbc.update("UPDATE alliance_order SET next_review_at=? WHERE id=?",Timestamp.from(clock.instant().plusSeconds(30)),order.id());
+                }
+                execute(group,order);
+                if(!order.kind().equals("ATTACK") && !target.battleActive() && !clock.instant().isBefore(order.arriveAt()) && jdbc.queryForObject("SELECT count(*) FROM alliance_assignment WHERE order_id=? AND status='ARRIVED'",Integer.class,order.id())>0)
+                    end(order,"COMPLETED","Contributing armies reached the objective.");
+            } else {
+                boolean bot=Boolean.TRUE.equals(jdbc.queryForObject("SELECT is_bot FROM game_user WHERE id=?",Boolean.class,group.leaderId()));
+                Instant next=jdbc.queryForObject("SELECT next_plan_at FROM alliance WHERE id=?",Timestamp.class,id).toInstant();
+                if(bot && !clock.instant().isBefore(next)) {
+                    plan(group);
+                    jdbc.update("UPDATE alliance SET next_plan_at=? WHERE id=?",Timestamp.from(clock.instant().plusSeconds(1800)),id);
+                }
+            }
+        }
+    }
+    private List<Long> bots(long alliance) {
+        return jdbc.queryForList("SELECT m.user_id FROM alliance_member m JOIN game_user u ON u.id=m.user_id WHERE m.alliance_id=? AND u.is_bot ORDER BY m.user_id",Long.class,alliance);
+    }
+    private void plan(AllianceService.Group g) {
+        List<CityArmy> force=bots(g.id()).stream().flatMap(u->armies.projectedOwn(u).stream()).filter(a->a.arrivesAt==null).toList();
+        if(force.isEmpty())return;
+        var map=world.world();
+        // Reinforce publicly threatened friendly cities before expanding against neutrals.
+        var threatened=map.cities().stream().filter(c->g.countryId().equals(c.countryId()) && (c.battleActive()
+                || armies.publicMovements().stream().anyMatch(a->c.id().equals(a.destinationCityId)&&!g.countryId().equals(a.countryId))))
+                .findFirst();
+        WorldService.CityDto target=threatened.orElseGet(()->map.cities().stream().filter(c->c.countryId()==null)
+                .filter(c->force.stream().anyMatch(a->!path(a.cityId,c.id(),g.countryId()).isEmpty()))
+                .min(Comparator.comparingDouble(c->armies.visibleAt(c.id()).stream().mapToDouble(AllianceAiService::strength).sum()
+                        /Math.max(1,c.multiplier()))).orElse(null));
+        if(target==null)return;
+        int maxSeconds=force.stream().mapToInt(a->{var p=path(a.cityId,target.id(),g.countryId());return p.isEmpty()?0:(p.size()-1)*(travel(a)+10);}).max().orElse(0);
+        alliances.issue(g.leaderId(),g.id(),new AllianceService.Request(threatened.isPresent()?"DEFEND":"ATTACK",target.id(),clock.instant().plusSeconds(Math.max(120,maxSeconds+60)),threatened.isPresent()?5:3));
+    }
+    private record Candidate(CityArmy army,List<String> route,double score) { }
+    private void assess(AllianceService.Group g,AllianceService.Order o) {
+        List<CityArmy> enemies=armies.visibleAt(o.cityId()).stream().filter(a->!g.countryId().equals(a.countryId)).toList();
+        double enemy=enemies.stream().mapToDouble(AllianceAiService::strength).sum();
+        // Visible incoming hostile armies contribute uncertainty; counts are not inferred from private state.
+        boolean incoming=armies.publicMovements().stream().anyMatch(a->o.cityId().equals(a.destinationCityId)&&!g.countryId().equals(a.countryId));
+        Map<Long,List<Candidate>> chosen=new LinkedHashMap<>();Map<Long,Integer> totals=new HashMap<>();
+        for(long bot:bots(g.id())) {
+            var own=armies.projectedOwn(bot);totals.put(bot,own.size());
+            var profiles=jdbc.queryForList("SELECT personality FROM ai_bot WHERE user_id=?",String.class,bot);
+            var personality=profiles.isEmpty()?AiPersonality.BALANCED:AiPersonality.valueOf(profiles.getFirst());
+            int quota=Math.min(own.size(),Math.max(1,(int)Math.ceil(own.size()*(.25+.1*o.priority())*personality.cooperation)));
+            List<Candidate> eligible=new ArrayList<>();
+            for(CityArmy a:own) {
+                if(a.arrivesAt!=null || world.city(a.cityId).battleActive())continue;
+                if(jdbc.queryForObject("SELECT count(*) FROM alliance_assignment WHERE order_id=? AND army_id=?::uuid",Integer.class,o.id(),a.id)>0)continue;
+                long count=a.slots.stream().mapToLong(CityArmy.Slot::count).sum();
+                double attackFood=count*new com.fourbanners.server.battle.BattleEngine.Settings().foodPerSoldier;
+                if(count<MIN_SOLDIERS || a.food<attackFood*3)continue;
+                var route=path(a.cityId,o.cityId(),g.countryId());
+                if(route.isEmpty() || clock.instant().plusSeconds((long)(route.size()-1)*(travel(a)+10)).isAfter(o.arriveAt()))continue;
+                double readiness=Math.min(1,a.food/(attackFood*10));
+                double score=40+o.priority()*10+readiness*20-Math.max(0,route.size()-2)*5
+                        +(personality.cooperation-1)*10-(personality.caution-1)*30;
+                if(score>=60)eligible.add(new Candidate(a,route,score));
+            }
+            eligible.sort(Comparator.comparingDouble((Candidate c)->strength(c.army())).reversed());
+            int already=jdbc.queryForObject("SELECT count(*) FROM alliance_assignment WHERE order_id=? AND user_id=? AND status IN ('PLANNED','MOVING','ARRIVED')",Integer.class,o.id(),bot);
+            chosen.put(bot,eligible.stream().limit(Math.max(0,quota-already)).toList());
+        }
+        double contribution=chosen.values().stream().flatMap(List::stream).mapToDouble(c->effective(c.army(),enemies)).sum();
+        // Count existing commitments, so a later review never treats allies already on the road as absent.
+        for(long bot:bots(g.id()))for(CityArmy a:armies.projectedOwn(bot))
+            if(jdbc.queryForObject("SELECT count(*) FROM alliance_assignment WHERE order_id=? AND army_id=?::uuid AND status IN ('PLANNED','MOVING','ARRIVED')",Integer.class,o.id(),a.id)>0)contribution+=effective(a,enemies);
+        boolean safe=!o.kind().equals("ATTACK") || contribution>=enemy*(world.city(o.cityId()).countryId()==null?1.15:1.6)*(incoming?1.25:1);
+        if(!safe)jdbc.update("UPDATE alliance_assignment SET status='CANCELLED',reason='Visible defenders now outweigh the coalition.' WHERE order_id=? AND status='PLANNED'",o.id());
+        for(var entry:chosen.entrySet()) {
+            long bot=entry.getKey();
+            if(safe)for(Candidate c:entry.getValue())jdbc.update("INSERT INTO alliance_assignment(order_id,user_id,army_id,route) VALUES (?,?,?::uuid,?::jsonb) ON CONFLICT DO NOTHING",o.id(),bot,c.army().id,json(c.route()));
+            int committed=jdbc.queryForObject("SELECT count(*) FROM alliance_assignment WHERE order_id=? AND user_id=? AND status IN ('PLANNED','MOVING','ARRIVED')",Integer.class,o.id(),bot);
+            String status=committed==0?"DECLINED":committed<totals.get(bot)?"PARTIAL":"ACCEPTED";
+            String reason=!safe?"Visible defenders outweigh the coalition; continue training and production.":committed==0?"No idle army with 500 soldiers, three attacks of food and a reachable deadline.":status.equals("PARTIAL")?"Contribute ready armies; retain reserves or unavailable armies.":"Ready armies committed to the shared objective.";
+            double score=entry.getValue().stream().mapToDouble(Candidate::score).average().orElse(0);
+            jdbc.update("INSERT INTO alliance_response(order_id,user_id,status,reason,committed,available,score) VALUES (?,?,?,?,?,?,?) ON CONFLICT(order_id,user_id) DO UPDATE SET status=EXCLUDED.status,reason=EXCLUDED.reason,committed=EXCLUDED.committed,available=EXCLUDED.available,score=EXCLUDED.score",o.id(),bot,status,reason,committed,totals.get(bot),score);
+        }
+    }
+    private void execute(AllianceService.Group g,AllianceService.Order o) {
+        for(var row:jdbc.queryForList("SELECT * FROM alliance_assignment WHERE order_id=? AND status IN ('PLANNED','MOVING') ORDER BY id",o.id())) {
+            long id=((Number)row.get("id")).longValue(), user=((Number)row.get("user_id")).longValue();String armyId=row.get("army_id").toString();
+            if(!Objects.equals(alliances.membership(user),g.id()) || !Boolean.TRUE.equals(jdbc.queryForObject("SELECT is_bot FROM game_user WHERE id=?",Boolean.class,user))) {assignment(id,"CANCELLED","Not an AI alliance member.");continue;}
+            var a=armies.projectedOwn(user).stream().filter(v->v.id.equals(armyId)).findFirst().orElse(null);
+            if(a==null){assignment(id,"FAILED","Army no longer exists.");continue;}
+            if(a.arrivesAt!=null)continue;
+            if(a.cityId.equals(o.cityId())){assignment(id,"ARRIVED","Reached objective; combat remains server-controlled.");continue;}
+            long count=a.slots.stream().mapToLong(CityArmy.Slot::count).sum();
+            if(count<MIN_SOLDIERS || a.food<count*3*new com.fourbanners.server.battle.BattleEngine.Settings().foodPerSoldier){assignment(id,"FAILED","Army no longer meets soldier or food requirements.");continue;}
+            if(world.city(a.cityId).battleActive()){assignment(id,"FAILED","Army entered combat; no retreat or forced movement.");continue;}
+            var route=path(a.cityId,o.cityId(),g.countryId());
+            if(route.size()<2){assignment(id,"FAILED","No route through friendly cities.");continue;}
+            Instant departure=route.size()==2?o.arriveAt().minusSeconds(travel(a)):clock.instant();
+            if(departure.isAfter(clock.instant())) {assignment(id,"PLANNED","Waiting at staging city for the coordinated departure.");continue;}
+            if(departure.isBefore(clock.instant().minusSeconds(3)) || (route.size()>2 && clock.instant().plusSeconds((long)(route.size()-1)*travel(a)).isAfter(o.arriveAt()))) {assignment(id,"FAILED","Cannot meet the shared arrival deadline.");continue;}
+            String next=route.get(1);
+            try {
+                nested.executeWithoutResult(tx->armies.dispatchAt(user,armyId,next,departure));
+                assignment(id,"MOVING",route.size()==2?"Final leg scheduled for the shared arrival time.":"Moving through friendly territory to the staging city.");
+            } catch(ApiException ex) {assignment(id,"FAILED",ex.getMessage());}
+        }
+    }
+    private void assignment(long id,String status,String reason){jdbc.update("UPDATE alliance_assignment SET status=?,reason=? WHERE id=?",status,reason,id);}
+    private void end(AllianceService.Order o,String status,String reason) {
+        jdbc.update("UPDATE alliance_order SET status=?,reason=? WHERE id=?",status,reason,o.id());
+        jdbc.update("UPDATE alliance_assignment SET status='CANCELLED',reason=? WHERE order_id=? AND status IN ('PLANNED','MOVING')",reason,o.id());
+    }
+    private int travel(CityArmy a){return balances.current().rules().travelSecondsPerRoute().get(a.type);}
+    /** Shortest route; only the final city may be hostile. */
+    private List<String> path(String from,String to,String country) {
+        var map=world.world();Set<String> friendly=new HashSet<>();map.cities().stream().filter(c->country.equals(c.countryId())&&!c.battleActive()).forEach(c->friendly.add(c.id()));
+        Map<String,String> previous=new HashMap<>();ArrayDeque<String> q=new ArrayDeque<>();q.add(from);previous.put(from,null);
+        while(!q.isEmpty()) {
+            String current=q.remove();if(current.equals(to))break;
+            for(var r:map.routes()) {
+                String next=r.from().equals(current)?r.to():r.to().equals(current)?r.from():null;
+                if(next!=null&&!previous.containsKey(next)&&(next.equals(to)||friendly.contains(next))){previous.put(next,current);q.add(next);}
+            }
+        }
+        if(!previous.containsKey(to))return List.of();
+        List<String> route=new ArrayList<>();for(String p=to;p!=null;p=previous.get(p))route.add(p);Collections.reverse(route);return route;
+    }
+    private static double strength(CityArmy a) {
+        var combat=new com.fourbanners.server.battle.BattleEngine.Settings();
+        return a.slots.stream().mapToDouble(s->s.count()*Math.sqrt(combat.tierAttack[s.tier()-1]*combat.tierHp[s.tier()-1])*Math.max(.2,a.attack/combat.attackBaseline)).sum();
+    }
+    private static double effective(CityArmy a,List<CityArmy> enemies) {
+        String dominant=enemies.stream().max(Comparator.comparingDouble(AllianceAiService::strength)).map(v->v.type).orElse("");
+        boolean counter=(a.type.equals("INFANTRY")&&dominant.equals("ARCHER"))||(a.type.equals("ARCHER")&&dominant.equals("CAVALRY"))||(a.type.equals("CAVALRY")&&dominant.equals("INFANTRY"));
+        return strength(a)*(counter?1+new com.fourbanners.server.battle.BattleEngine.Settings().counterBonus:1);
+    }
+    private String json(Object value){try{return mapper.writeValueAsString(value);}catch(Exception e){throw new IllegalStateException(e);}}
+}

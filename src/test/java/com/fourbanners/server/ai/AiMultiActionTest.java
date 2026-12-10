@@ -37,6 +37,38 @@ class AiMultiActionTest extends IntegrationTestBase {
     }
 
     @Test
+    void developsEveryOwnedLandAndDryRunsDoNotSkipTheNextLand() throws Exception {
+        pilot.initializePopulation(1);
+        long bot=jdbc.queryForObject("SELECT user_id FROM ai_bot WHERE ordinal=1",Long.class);
+        var state=states.load(bot);state.money=100000;states.save(bot,state);
+        var me=economy.project(bot);
+        var extra=world.world().cities().stream().filter(c->me.player().countryId().equals(c.countryId())
+                && !c.id().equals(me.lands().getFirst().cityId())).limit(2).toList();
+        for(var city:extra)economy.establishLand(bot,city.id());
+        state=states.load(bot);
+        for(var land:state.lands) {land.wood=4000;land.iron=4000;land.food=4000;}
+        states.save(bot,state);
+        var landIds=economy.project(bot).lands().stream().map(l->l.id()).toList();
+        assertThat(landIds).hasSize(3);
+        for(int round=0;round<4;round++) {
+            clock.advance(Duration.ofMinutes(30));
+            jdbc.update("UPDATE ai_bot SET next_decision_at=? WHERE user_id=?",Timestamp.from(clock.instant()),bot);
+            // Preview must leave the persisted development focus unchanged.
+            pilot.runDue(false);
+            clock.advance(Duration.ofSeconds(1));
+            jdbc.update("UPDATE ai_bot SET next_decision_at=? WHERE user_id=?",Timestamp.from(clock.instant()),bot);
+            assertThat(pilot.runDue(true).decided()).isEqualTo(1);
+            var plan=mapper.readTree(jdbc.queryForObject("SELECT plan::text FROM ai_decision WHERE bot_user_id=? AND status<>'DRY_RUN' ORDER BY id DESC LIMIT 1",String.class,bot));
+            final String expected=landIds.get(round%3);
+            var builds=new ArrayList<String>();
+            for(var action:plan.get("actions")) if(action.get("kind").asText().equals("BUILD")) builds.add(action.at("/arguments/landId").asText());
+            assertThat(builds).as("Round %s: %s",round,plan).isNotEmpty().containsOnly(expected);
+            assertThat(plan.get("outcomes").findValuesAsText("status")).containsOnly("SUCCEEDED");
+            assertThat(economy.project(bot).jobs().stream().filter(j->"BUILD".equals(j.kind())).map(j->j.landId()).toList()).contains(expected);
+        }
+    }
+
+    @Test
     void deterministicDecisionExecutesSeveralAffordableActionsOnce() throws Exception {
         pilot.initializeExactlyTen();
         long bot = jdbc.queryForObject("SELECT user_id FROM ai_bot WHERE ordinal=1", Long.class);
@@ -69,9 +101,10 @@ class AiMultiActionTest extends IntegrationTestBase {
         economy.recruit(bot, me.lands().getFirst().cityId());
         var state = states.load(bot);
         state.money = 0;
-        var land = state.lands.getFirst(); land.wood = 0; land.iron = 0; land.food = 685;
+        var land = state.lands.getFirst(); land.wood = 0; land.iron = 0; land.food = 27;
+        state.leaders.getFirst().leadership = 50;
         land.buildings.add(new com.fourbanners.server.economy.PlayerState.Building(19, "WAREHOUSE", 1));
-        land.soldiers.add(new com.fourbanners.server.economy.PlayerState.SoldierStack("CAVALRY", 2, 137));
+        land.soldiers.add(new com.fourbanners.server.economy.PlayerState.SoldierStack("CAVALRY", 2, 537));
         states.save(bot, state);
         jdbc.update("UPDATE ai_bot SET next_decision_at=? WHERE user_id=?", Timestamp.from(clock.instant()), bot);
         String before = jdbc.queryForObject("SELECT state::text FROM player_state WHERE user_id=?", String.class, bot);
@@ -81,9 +114,9 @@ class AiMultiActionTest extends IntegrationTestBase {
         pilot.runDue(true);
         var army = armies.own(bot).getFirst();
         assertThat(army.type).isEqualTo("CAVALRY");
-        assertThat(army.slots).extracting(com.fourbanners.server.world.CityArmy.Slot::count).containsExactly(28L,28L,27L,27L,27L);
+        assertThat(army.slots).extracting(com.fourbanners.server.world.CityArmy.Slot::count).containsExactly(108L,108L,107L,107L,107L);
         assertThat(army.slots).allSatisfy(slot -> assertThat(slot.tier()).isEqualTo(2));
-        assertThat(army.food).isEqualTo(685);
+        assertThat(army.food).isEqualTo(27); // ceil(537 soldiers × 5 rounds × 0.01 food)
         assertThat(economy.project(bot).lands().getFirst().soldiers()).isEmpty();
 
         army.destinationCityId = world.world().cities().stream().filter(c -> !c.id().equals(army.cityId)).findFirst().orElseThrow().id();
@@ -124,7 +157,7 @@ class AiMultiActionTest extends IntegrationTestBase {
         }
         var neutral = world.world().cities().stream().filter(c -> c.countryId()==null).findFirst().orElseThrow();
         var guards=armies.city(neutral.id()).armies();
-        assertThat(guards).hasSize(10);
+        assertThat(guards).hasSize(11);
         assertThat(guards).allSatisfy(a -> assertThat(a.slots).hasSize(5));
         assertThat(guards.stream().flatMap(a -> a.slots.stream()).mapToLong(com.fourbanners.server.world.CityArmy.Slot::count).sum())
                 .isEqualTo(neutral.neutralSoldiers());

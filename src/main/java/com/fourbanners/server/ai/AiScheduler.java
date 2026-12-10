@@ -16,7 +16,7 @@ public class AiScheduler {
     }
 
     /** Check every 60 seconds and execute any due bot decisions. */
-    @Scheduled(fixedDelay = 60_000, initialDelay = 30_000)
+    @Scheduled(fixedDelay = 60_000, initialDelay = 30_000, scheduler="aiClock")
     public void runDueBots() {
         try {
             var result = pilot.runDue(true);

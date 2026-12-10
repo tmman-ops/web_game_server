@@ -31,7 +31,7 @@ public class CityArmyService {
     static final int GRID_LAST = GRID_SIZE - 1;
     static final int GRID_CENTER = GRID_SIZE / 2;
     public record Gate(String id, String label, int x, int y) { }
-    public record Battlefield(String cityId, int size, String mode, List<Gate> gates, List<CityArmy> armies) { }
+    public record Battlefield(String cityId, int size, String mode, List<Gate> gates, List<CityArmy> armies, double foodPerSoldier) { }
     public record Formation(String landId, String leaderId, String type, List<CityArmy.Slot> slots,
                             Long food, Integer x, Integer y) { }
     private final JdbcTemplate jdbc;
@@ -69,11 +69,12 @@ public class CityArmyService {
         for (CityArmy a : jdbc.query("SELECT state::text FROM army WHERE city_id = ? OR state->>'destinationCityId' = ? ORDER BY id",
                 (rs, i) -> read(rs.getString(1)), cityId, cityId)) {
             arrive(a, now);
-            if (a.cityId.equals(cityId) && a.destinationCityId == null) armies.add(a);
+            if (a.cityId.equals(cityId) && (a.destinationCityId == null || now.isBefore(a.departsAt))) armies.add(a);
         }
         armies.sort(java.util.Comparator.comparing((CityArmy a) -> a.stationedAt == null ? Instant.EPOCH : a.stationedAt)
                 .thenComparing(a -> a.id));
-        return new Battlefield(cityId, GRID_SIZE, inBattle(cityId) ? "BATTLE" : "PEACE", gates(city), armies);
+        return new Battlefield(cityId, GRID_SIZE, inBattle(cityId) ? "BATTLE" : "PEACE", gates(city), armies,
+                new com.fourbanners.server.battle.BattleEngine.Settings().foodPerSoldier);
     }
 
     @Transactional
@@ -89,6 +90,36 @@ public class CityArmyService {
         List<CityArmy> armies = jdbc.query("SELECT state::text FROM army WHERE user_id = ? ORDER BY id",
                 (rs, i) -> read(rs.getString(1)), userId);
         return armies;
+    }
+
+    /** Same visible army information as the city screen, without creating garrisons or settling travel. */
+    public List<CityArmy> visibleAt(String cityId) {
+        var city=requireCity(cityId);
+        List<CityArmy> result=new ArrayList<>(jdbc.query("SELECT state::text FROM army WHERE city_id=? AND (state->>'destinationCityId' IS NULL OR (state->>'departsAt')::timestamptz > ?)",
+                (rs,i)->read(rs.getString(1)),cityId,java.sql.Timestamp.from(clock.instant())));
+        if(city.countryId()==null) {
+            var saved=jdbc.queryForList("SELECT armies::text FROM city_garrison WHERE city_id=?",String.class,cityId);
+            if(saved.isEmpty())result.addAll(generate(city));
+            else try {result.addAll(mapper.readValue(saved.getFirst(),new TypeReference<List<CityArmy>>(){}));}
+            catch(JsonProcessingException e){throw new IllegalStateException(e);}
+        }
+        return result;
+    }
+
+    /** Internal coordinator command. Up to one scheduler tick of lateness preserves a shared arrival instant. */
+    @Transactional
+    public void dispatchAt(long userId,String id,String targetCity,Instant departure) {
+        Balance b=balances.current();
+        if(departure.isBefore(clock.instant().minusSeconds(3)) || departure.isAfter(clock.instant()))
+            throw ApiException.conflict("DEADLINE_MISSED","The coordinated departure is not due or was missed.");
+        mutate(userId,id,a->{
+            requireAdmission(targetCity,a.countryId);
+            if(world.world().routes().stream().noneMatch(r->(r.from().equals(a.cityId)&&r.to().equals(targetCity))||(r.to().equals(a.cityId)&&r.from().equals(targetCity))))
+                throw ApiException.badRequest("NO_ROUTE","Choose a connected city.");
+            Gate gate=gates(requireCity(targetCity)).stream().filter(g->g.id().equals(a.cityId)).findFirst().orElseThrow();
+            a.destinationCityId=targetCity;a.targetX=gate.x();a.targetY=gate.y();a.departsAt=departure;
+            a.arrivesAt=departure.plusSeconds(b.rules().travelSecondsPerRoute().get(a.type));
+        });
     }
 
     /** Public movement metadata only; troop composition, food and leader statistics are omitted by AI snapshots. */
@@ -128,7 +159,7 @@ public class CityArmyService {
             }
             total += slot.count();
             needed[slot.tier()] += slot.count();
-            if (slot.count() > 0) slots.add(slot);
+            slots.add(slot);
         }
         if (total == 0 || total > (long) leader.leadership * 20) {
             throw ApiException.conflict("LEADERSHIP_LIMIT", "Choose soldiers within this leader's capacity.");
@@ -187,6 +218,43 @@ public class CityArmyService {
         });
     }
 
+
+    public record AttackRequest(List<String> armyIds, String cityId) { }
+    public record Departure(String armyId, Instant departsAt, Instant arrivesAt) { }
+    public record AttackPlan(List<Departure> departures, Instant arrivesAt) { }
+
+    @Transactional
+    public AttackPlan planAttack(long userId, AttackRequest request, boolean execute) {
+        lockCommands();
+        if (request.armyIds()==null || request.armyIds().isEmpty() || request.armyIds().size()>100
+                || request.armyIds().stream().anyMatch(java.util.Objects::isNull)
+                || new HashSet<>(request.armyIds()).size()!=request.armyIds().size())
+            throw ApiException.badRequest("INVALID_ARMIES","Choose 1 to 100 distinct armies.");
+        requireCity(request.cityId());
+        var selected=new ArrayList<CityArmy>();
+        int longest=0;
+        var times=balances.current().rules().travelSecondsPerRoute();
+        for (String id:request.armyIds()) {
+            CityArmy a=lockArmy(userId,id); idle(a); friendly(a.countryId,a.cityId);
+            requireAdmission(request.cityId(),a.countryId);
+            if (world.world().routes().stream().noneMatch(r -> (r.from().equals(a.cityId)&&r.to().equals(request.cityId()))
+                    || (r.to().equals(a.cityId)&&r.from().equals(request.cityId()))))
+                throw ApiException.badRequest("NO_ROUTE","Every army must be in a city connected to the target.");
+            selected.add(a); longest=Math.max(longest,times.get(a.type));
+        }
+        Instant arrival=clock.instant().plusSeconds(longest);
+        var departures=new ArrayList<Departure>();
+        for (CityArmy a:selected) {
+            Instant departure=arrival.minusSeconds(times.get(a.type));
+            departures.add(new Departure(a.id,departure,arrival));
+            if (execute) {
+                Gate gate=gates(requireCity(request.cityId())).stream().filter(g->g.id().equals(a.cityId)).findFirst().orElseThrow();
+                a.destinationCityId=request.cityId();a.targetX=gate.x();a.targetY=gate.y();
+                a.departsAt=departure;a.arrivesAt=arrival;saveArmy(a);
+            }
+        }
+        return new AttackPlan(departures,arrival);
+    }
 
     /** Allow a march to a non-friendly city. Battle resolution is not simulated here. */
     @Transactional
@@ -299,6 +367,14 @@ public class CityArmyService {
         jdbc.update("UPDATE army SET city_id=?,state=?::jsonb WHERE id=?::uuid", a.cityId, write(a), a.id);
     }
 
+    /** Snapshot current leader abilities on admission, never rewrite an active battle's stats. */
+    public void refreshLeader(CityArmy a) {
+        if(a.ownerId==null || a.leaderId==null)return;
+        players.load(Long.parseLong(a.ownerId)).leaders.stream().filter(l->l.id.equals(a.leaderId)).findFirst().ifPresent(l->{
+            a.attack=l.attack;a.speed=l.speed;a.leadership=l.leadership;
+        });
+    }
+
     private PlayerStateStore.Locked requirePlayer(long userId) {
         PlayerStateStore.Locked p = players.lockAndLoad(userId);
         if (p == null) throw ApiException.notFound("PLAYER_NOT_FOUND", "Player not found.");
@@ -360,24 +436,23 @@ public class CityArmyService {
         HashSet<Integer> positions = new HashSet<>();
         positions.add(GRID_CENTER * GRID_SIZE + GRID_CENTER);
         List<CityArmy> result = new ArrayList<>();
-        int remaining = city.neutralSoldiers();
+        int tier = city.multiplier() >= 3 ? 3 : city.multiplier() >= 1.5 ? 2 : 1;
+        int commandCount = tier == 3 ? 2500 : tier == 2 ? 1000 : 500;
         String[] types = {"INFANTRY", "CAVALRY", "ARCHER"};
-        for (int i = 0; i < 10; i++) {
+        for (int i = 0; i < 11; i++) {
             CityArmy a = new CityArmy();
             a.id = city.id() + "-neutral-" + i; a.countryId = "neutral"; a.color = "#77736a";
-            a.cityId = city.id(); a.classification = i < 6 ? "NORMAL" : i < 9 ? "ELITE" : "COMMAND";
+            a.cityId = city.id(); a.classification = i < 10 ? "NORMAL" : "COMMAND";
             a.name = "Neutral " + a.classification + " " + (i + 1); a.type = types[i % 3];
-            int weight = i < 6 ? 1 : i < 9 ? 2 : 3;
-            int count = i == 9 ? remaining : Math.max(1, city.neutralSoldiers() * weight / 15);
-            remaining -= count;
+            int count = i == 10 ? commandCount : (city.neutralSoldiers() - commandCount) / 10;
             int position;
             do {
                 position = (2 + random.nextInt(GRID_SIZE - 4)) * GRID_SIZE + 2 + random.nextInt(GRID_SIZE - 4);
             } while (!positions.add(position));
             a.x = position % GRID_SIZE; a.y = position / GRID_SIZE;
-            a.attack = a.speed = 50 + (weight - 1) * 15;
+            a.attack = a.speed = i == 10 ? 80 : 50;
             a.leadership = Math.max(50, (count + 19) / 20); a.food = count * 20L;
-            a.slots.addAll(CityArmy.distribute(i < 6 ? 1 : i < 9 ? 3 : 4, count));
+            a.slots.addAll(CityArmy.distribute(i == 10 ? tier + 1 : tier, count));
             result.add(a);
         }
         return result;

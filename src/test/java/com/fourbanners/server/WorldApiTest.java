@@ -20,10 +20,53 @@ import com.fourbanners.server.support.IntegrationTestBase;
 class WorldApiTest extends IntegrationTestBase {
 
     @Test
+    void expansionPreservesExistingCitiesAndRoadsAcrossSeeds() {
+        for (long seed : new long[] {0, 1, 42, 123456, -17, Long.MAX_VALUE}) {
+            var original = com.fourbanners.server.world.WorldGenerator.generate(seed);
+            var expanded = com.fourbanners.server.world.WorldGenerator.expand(original,seed);
+            assertThat(expanded.cities()).hasSize(150).containsAll(original.cities());
+            assertThat(expanded.routes()).containsAll(original.routes()).doesNotHaveDuplicates();
+            // Adding only one road per new city would add no alternate paths.
+            assertThat(expanded.routes().size()).isGreaterThan(original.routes().size()+50);
+            assertThat(com.fourbanners.server.world.WorldGenerator.connected(expanded.cities(),expanded.routes())).isTrue();
+            assertThat(expanded.cities().subList(100,150)).allSatisfy(c -> {
+                assertThat(c.countryId()).isNull();
+                assertThat(c.initial()).isFalse();
+                assertThat(c.neutralSoldiers()).isPositive();
+            });
+            var guarded = com.fourbanners.server.world.WorldGenerator.rebalance(expanded,seed);
+            assertThat(com.fourbanners.server.world.WorldGenerator.connected(guarded.cities(),guarded.routes())).isTrue();
+            assertThat(guarded.cities().stream().filter(c->c.multiplier()==1).count()).isEqualTo(102);
+            assertThat(guarded.cities().stream().filter(c->c.multiplier()==1.5).count()).isEqualTo(32);
+            assertThat(guarded.cities().stream().filter(c->c.multiplier()==3).count()).isEqualTo(16);
+            for (int q=0;q<4;q++) {
+                final int region=q;
+                var regional=guarded.cities().stream().filter(c->(c.x()>=800?1:0)+(c.y()>=500?2:0)==region).toList();
+                assertThat(regional.stream().filter(c->c.multiplier()==3).count()).isEqualTo(4);
+                assertThat(regional.stream().filter(c->c.multiplier()==1.5).count()).isEqualTo(8);
+            }
+            var upgraded=com.fourbanners.server.world.WorldGenerator.rebalance(guarded,seed,true);
+            assertThat(upgraded.routes()).containsExactlyElementsOf(guarded.routes());
+            var byId=guarded.cities().stream().collect(java.util.stream.Collectors.toMap(c->c.id(),c->c));
+            Set<Integer> guardedRegions=new HashSet<>();
+            for (var road:guarded.routes()) {
+                var a=byId.get(road.from());var b=byId.get(road.to());
+                if(a.initial() || b.initial()) {assertThat(a.multiplier()).isEqualTo(1);assertThat(b.multiplier()).isEqualTo(1);}
+                int qa=(a.x()>=800?1:0)+(a.y()>=500?2:0),qb=(b.x()>=800?1:0)+(b.y()>=500?2:0);
+                if(qa!=qb) {
+                    assertThat(a.multiplier()).isEqualTo(1.5);assertThat(b.multiplier()).isEqualTo(1.5);
+                    guardedRegions.add(qa);guardedRegions.add(qb);
+                }
+            }
+            assertThat(guardedRegions).containsExactlyInAnyOrder(0,1,2,3);
+        }
+    }
+
+    @Test
     void seededWorldMatchesReferenceScenarioAndIsConnected() {
         JsonNode world = client().get("/api/world").body();
         JsonNode cities = world.get("cities");
-        assertThat(cities.size()).isEqualTo(100);
+        assertThat(cities.size()).isEqualTo(150);
         assertThat(world.get("countries").size()).isEqualTo(4);
         assertThat(world.at("/season/status").asText()).isEqualTo("ECONOMY_ALPHA");
         assertThat(world.at("/population/ai").asLong()).isZero();
@@ -53,9 +96,9 @@ class WorldApiTest extends IntegrationTestBase {
                 high.add(c);
             }
         }
-        assertThat(ids).hasSize(100);
-        assertThat(names).hasSize(100);
-        assertThat(byMultiplier).containsEntry(1.0, 50).containsEntry(1.5, 40).containsEntry(3.0, 10);
+        assertThat(ids).hasSize(150);
+        assertThat(names).hasSize(150);
+        assertThat(byMultiplier).containsEntry(1.0, 102).containsEntry(1.5, 32).containsEntry(3.0, 16);
         assertThat(byMultiplier).hasSize(3);
         assertThat(initial).hasSize(16);
         assertThat(initialByCountry).hasSize(4).allSatisfy((k, v) -> assertThat(v).isEqualTo(4));
@@ -93,7 +136,7 @@ class WorldApiTest extends IntegrationTestBase {
                 }
             }
         }
-        assertThat(seen).hasSize(100);
+        assertThat(seen).hasSize(150);
     }
 
     @Test
@@ -149,14 +192,14 @@ class WorldApiTest extends IntegrationTestBase {
             assertThat(b.get("cost").has("money")).isTrue();
         }
         assertThat(types).contains("TECHNOLOGY", "WAREHOUSE", "INFANTRY_BARRACKS");
-        // Bundled infantry costs: tiers 2 and 3 double the old values, tier 4 quadruples them.
-        long[][] infantry = {{3, 2, 5}, {12, 10, 18}, {20, 20, 30}, {64, 72, 96}};
+        // All tiers cost one fifth of their previous resource amounts.
+        double[][] infantry = {{0.6, 0.4, 1}, {2.4, 2, 3.6}, {4, 4, 6}, {12.8, 14.4, 19.2}};
         for (JsonNode u : cat.get("units")) {
             if (u.get("type").asText().equals("INFANTRY")) {
-                long[] expected = infantry[u.get("tier").asInt() - 1];
-                assertThat(u.at("/cost/wood").asLong()).isEqualTo(expected[0]);
-                assertThat(u.at("/cost/iron").asLong()).isEqualTo(expected[1]);
-                assertThat(u.at("/cost/food").asLong()).isEqualTo(expected[2]);
+                double[] expected = infantry[u.get("tier").asInt() - 1];
+                assertThat(u.at("/cost/wood").asDouble()).isEqualTo(expected[0]);
+                assertThat(u.at("/cost/iron").asDouble()).isEqualTo(expected[1]);
+                assertThat(u.at("/cost/food").asDouble()).isEqualTo(expected[2]);
                 assertThat(u.get("building").asText()).isEqualTo("INFANTRY_BARRACKS");
             }
         }

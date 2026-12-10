@@ -108,6 +108,7 @@ public class PlayerState {
         public String nameZh;
         public String rarity;
         public int level = 1;
+        public long kills;
         public int attack;
         public int speed;
         public int leadership;

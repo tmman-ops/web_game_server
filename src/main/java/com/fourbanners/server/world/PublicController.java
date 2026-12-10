@@ -23,7 +23,7 @@ public class PublicController {
     public record BuildingCatalog(String type, String resource, double baseProductionPerHour, Balance.Cost cost, int maxLevel) {
     }
 
-    public record UnitCatalog(String type, int tier, Balance.Cost cost, String building, int movement, int range) {
+    public record UnitCatalog(String type, int tier, Balance.UnitCost cost, String building, int movement, int range) {
     }
 
     public record Catalog(List<BuildingCatalog> buildings, List<UnitCatalog> units, long recruitCost,

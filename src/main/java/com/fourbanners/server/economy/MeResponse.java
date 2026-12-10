@@ -6,7 +6,8 @@ import java.util.List;
 public record MeResponse(PlayerDto player, List<LandDto> lands, List<LeaderDto> leaders, String recruitAvailableAt,
                          List<JobDto> jobs) {
 
-    public record PlayerDto(String id, String username, String countryId, long money, int level, long kills) {
+    public record PlayerDto(String id, String username, String countryId, long money, int level, long kills,
+                            long nextLevelKills,long dailyMoney) {
     }
 
     public record RatesDto(double wood, double iron, double food, double money) {
@@ -23,7 +24,8 @@ public record MeResponse(PlayerDto player, List<LandDto> lands, List<LeaderDto> 
     }
 
     public record LeaderDto(String id, String name, String nameZh, String rarity, int level, int attack, int speed,
-                            int leadership, double attackGrowth, double speedGrowth, double leadershipGrowth) {
+                            int leadership, double attackGrowth, double speedGrowth, double leadershipGrowth,
+                            long kills,long nextLevelKills) {
     }
 
     /**

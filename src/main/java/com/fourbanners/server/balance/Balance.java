@@ -50,7 +50,18 @@ public record Balance(
     public record BuildingDef(double baseProductionPerHour, Cost cost) {
     }
 
-    public record UnitDef(List<Cost> tiers) {
+    /** Fractional per-soldier prices; charge whole resources once for the complete batch. */
+    public record UnitCost(double money, double wood, double iron, double food) {
+        public Cost times(long count) {
+            return new Cost(total(money,count),total(wood,count),total(iron,count),total(food,count));
+        }
+        private static long total(double price,long count) {
+            return java.math.BigDecimal.valueOf(price).multiply(java.math.BigDecimal.valueOf(count))
+                    .setScale(0,java.math.RoundingMode.CEILING).longValueExact();
+        }
+    }
+
+    public record UnitDef(List<UnitCost> tiers) {
     }
 
     public record StarterBuilding(int slot, String type, int level) {
@@ -144,13 +155,14 @@ public record Balance(
         return buildings.get(type.name());
     }
 
-    public Cost unitCost(UnitType type, int tier) {
+    public UnitCost unitCost(UnitType type, int tier) {
         return units.get(type.name()).tiers().get(tier - 1);
     }
 
     public long dailyMoney(int level) {
         int idx = Math.min(Math.max(level, 1), dailyMoneyByLevel.size()) - 1;
-        return dailyMoneyByLevel.get(idx);
+        long increment=dailyMoneyByLevel.size()==1?100:Math.max(0,dailyMoneyByLevel.getLast()-dailyMoneyByLevel.get(dailyMoneyByLevel.size()-2));
+        return dailyMoneyByLevel.get(idx)+Math.max(0L,(long)level-dailyMoneyByLevel.size())*increment;
     }
 
     /** Throws {@link IllegalStateException} describing the first invalid value. */
@@ -285,6 +297,12 @@ public record Balance(
         amount(name + ".wood", c.wood());
         amount(name + ".iron", c.iron());
         amount(name + ".food", c.food());
+    }
+
+    private static void cost(String name, UnitCost c) {
+        require(c != null, name + " missing");
+        for(double value:new double[]{c.money(),c.wood(),c.iron(),c.food()})
+            require(Double.isFinite(value) && value>=0 && value<=MAX_AMOUNT,name+" must contain finite costs within 0.."+MAX_AMOUNT);
     }
 
     /** Validates a named list of starting buildings (unique slots within the land's grid). */

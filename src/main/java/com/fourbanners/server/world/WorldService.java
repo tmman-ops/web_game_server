@@ -76,6 +76,8 @@ public class WorldService {
         this.clock = clock;
         this.props = props;
         seedIfEmpty();
+        expandWorld();
+        rebalanceWorld();
         load();
     }
 
@@ -114,6 +116,49 @@ public class WorldService {
             }
             jdbc.batchUpdate("INSERT INTO route (from_city, to_city) VALUES (?, ?)", routeArgs);
             log.info("Seeded world: {} cities, {} routes (seed {})", world.cities().size(), world.routes().size(), seed);
+        });
+    }
+
+    private void expandWorld() {
+        tx.executeWithoutResult(status -> {
+            jdbc.queryForObject("SELECT pg_advisory_xact_lock(?)::text", String.class, SEED_LOCK);
+            if (jdbc.queryForObject("SELECT map_revision FROM world_meta WHERE id=1", Integer.class) >= 2) return;
+            long seed = jdbc.queryForObject("SELECT seed FROM world_meta WHERE id=1", Long.class);
+            var oldCities = jdbc.query("SELECT id,name,name_zh,x,y,country_id,multiplier,initial,neutral_soldiers FROM city ORDER BY sort_order",
+                    (r,i) -> new WorldGenerator.City(r.getString(1),r.getString(2),r.getString(3),r.getInt(4),r.getInt(5),
+                            r.getString(6),r.getDouble(7),r.getBoolean(8),r.getInt(9)));
+            var oldRoutes = jdbc.query("SELECT from_city,to_city FROM route ORDER BY from_city,to_city",
+                    (r,i) -> new WorldGenerator.Route(r.getString(1),r.getString(2)));
+            var expanded = WorldGenerator.expand(new WorldGenerator.World(WorldGenerator.COUNTRIES,oldCities,oldRoutes),seed);
+            int order = jdbc.queryForObject("SELECT max(sort_order)+1 FROM city",Integer.class);
+            for (var c : expanded.cities().subList(oldCities.size(),expanded.cities().size())) {
+                jdbc.update("INSERT INTO city(id,name,name_zh,x,y,country_id,multiplier,initial,neutral_soldiers,sort_order) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                        c.id(),c.name(),c.nameZh(),c.x(),c.y(),c.countryId(),c.multiplier(),c.initial(),c.neutralSoldiers(),order++);
+            }
+            for (var r : expanded.routes()) jdbc.update("INSERT INTO route(from_city,to_city) VALUES (?,?) ON CONFLICT DO NOTHING",r.from(),r.to());
+            jdbc.update("UPDATE world_meta SET map_revision=2 WHERE id=1");
+            log.info("Expanded world to {} cities and {} routes",expanded.cities().size(),expanded.routes().size());
+        });
+    }
+
+    private void rebalanceWorld() {
+        tx.executeWithoutResult(status -> {
+            jdbc.queryForObject("SELECT pg_advisory_xact_lock(?)::text", String.class, SEED_LOCK);
+            int revision=jdbc.queryForObject("SELECT map_revision FROM world_meta WHERE id=1",Integer.class);
+            if (revision>=4) return;
+            long seed=jdbc.queryForObject("SELECT seed FROM world_meta WHERE id=1",Long.class);
+            var cities=jdbc.query("SELECT id,name,name_zh,x,y,country_id,multiplier,initial,neutral_soldiers FROM city ORDER BY sort_order",
+                    (r,i)->new WorldGenerator.City(r.getString(1),r.getString(2),r.getString(3),r.getInt(4),r.getInt(5),r.getString(6),r.getDouble(7),r.getBoolean(8),r.getInt(9)));
+            var roads=jdbc.query("SELECT from_city,to_city FROM route ORDER BY from_city,to_city",(r,i)->new WorldGenerator.Route(r.getString(1),r.getString(2)));
+            var updated=WorldGenerator.rebalance(new WorldGenerator.World(WorldGenerator.COUNTRIES,cities,roads),seed,revision>=3);
+            for (var c:updated.cities()) {
+                jdbc.update("UPDATE city SET multiplier=?,neutral_soldiers=? WHERE id=?",c.multiplier(),c.neutralSoldiers(),c.id());
+            }
+            // Travel already in progress retains its arrival deadline; new marches use the new corridors.
+            for (var r:roads) if (!updated.routes().contains(r)) jdbc.update("DELETE FROM route WHERE from_city=? AND to_city=?",r.from(),r.to());
+            jdbc.update("DELETE FROM city_garrison g USING city c WHERE g.city_id=c.id AND c.country_id IS NULL AND NOT EXISTS (SELECT 1 FROM battle b WHERE b.city_id=c.id AND b.status='RUNNING')");
+            jdbc.update("UPDATE world_meta SET map_revision=4 WHERE id=1");
+            log.info("Applied equal regional map: 102 circle, 32 triangle, 16 square cities; {} roads",updated.routes().size());
         });
     }
 

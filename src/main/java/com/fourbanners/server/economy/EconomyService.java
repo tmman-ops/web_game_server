@@ -167,10 +167,6 @@ public class EconomyService {
             Balance b = op.balance();
             PlayerState s = op.state();
             WorldService.CityDto city = friendlyCity(op.ctx().countryId(), cityId);
-            boolean hasLand = s.lands.stream().anyMatch(l -> l.cityId.equals(city.id()));
-            if (!hasLand) {
-                throw ApiException.conflict("NO_LAND_IN_CITY", "You need a land in this city to recruit here.");
-            }
             if (s.leaders.size() >= b.maxLeaders()) {
                 throw ApiException.conflict("LEADER_LIMIT_REACHED", "You already have the maximum of " + b.maxLeaders() + " leaders.");
             }
@@ -487,7 +483,8 @@ public class EconomyService {
                     List.copyOf(l.invented)));
         }
         List<MeResponse.LeaderDto> leaders = s.leaders.stream().map(l -> new MeResponse.LeaderDto(l.id, l.name, l.nameZh,
-                l.rarity, l.level, l.attack, l.speed, l.leadership, l.attackGrowth, l.speedGrowth, l.leadershipGrowth)).toList();
+                l.rarity, l.level, l.attack, l.speed, l.leadership, l.attackGrowth, l.speedGrowth, l.leadershipGrowth,
+                l.kills,Progression.nextKills(l.level,Progression.LEADER_BASE))).toList();
         String available = s.recruitAvailableAt != null && s.recruitAvailableAt.isAfter(now) ? s.recruitAvailableAt.toString() : null;
         List<MeResponse.JobDto> jobs = s.jobs.stream()
                 .sorted(Comparator.comparing((PlayerState.Job j) -> j.finishesAt))
@@ -496,7 +493,7 @@ public class EconomyService {
                         j.finishesAt.toString(), j.status))
                 .toList();
         return new MeResponse(new MeResponse.PlayerDto(String.valueOf(ctx.userId()), ctx.username(), ctx.countryId(),
-                floor(s.money), s.level, s.kills), lands, leaders, available, jobs);
+                floor(s.money), s.level, s.kills,Progression.nextKills(s.level,Progression.PLAYER_BASE),b.dailyMoney(s.level)), lands, leaders, available, jobs);
     }
 
     private static long floor(double v) {
