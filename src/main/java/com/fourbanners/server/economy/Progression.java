@@ -2,7 +2,7 @@ package com.fourbanners.server.economy;
 
 /** Each level costs twice the previous increment; neutral and player soldier kills count equally. */
 public final class Progression {
-    public static final long LEADER_BASE=100, PLAYER_BASE=5000;
+    public static final long LEADER_BASE=100, PLAYER_BASE=2500;
     private Progression() { }
     public static int level(long kills,long base) {
         int level=1;

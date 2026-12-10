@@ -118,7 +118,7 @@ class BattleLifecycleTest {
         var after=client.get("/api/me").body();
         assertThat(after.at("/player/kills").asLong()).isEqualTo(5047);
         assertThat(after.at("/player/level").asInt()).isEqualTo(2);
-        assertThat(after.at("/player/nextLevelKills").asLong()).isEqualTo(15000);
+        assertThat(after.at("/player/nextLevelKills").asLong()).isEqualTo(7500);
         assertThat(after.at("/player/dailyMoney").asLong()).isEqualTo(600);
         assertThat(after.at("/leaders/0/kills").asLong()).isEqualTo(147);
         assertThat(after.at("/leaders/0/level").asInt()).isEqualTo(2);
@@ -132,7 +132,7 @@ class BattleLifecycleTest {
         var reports=client.get("/api/reports").body();assertThat(reports).hasSize(1);
         assertThat(reports.at("/0/kills").asLong()).isEqualTo(57);
         assertThat(reports.at("/0/armies/0/foodUsed").asDouble()).isGreaterThan(0);
-        assertThat(reports.at("/0/levelBefore").asInt()).isEqualTo(1);
+        assertThat(reports.at("/0/levelBefore").asInt()).isEqualTo(2);
         assertThat(reports.at("/0/levelAfter").asInt()).isEqualTo(2);
         assertThat(client.post("/api/reports/"+id+"/read",Map.of()).status()).isEqualTo(200);
         assertThat(client.get("/api/reports").body().at("/0/read").asBoolean()).isTrue();

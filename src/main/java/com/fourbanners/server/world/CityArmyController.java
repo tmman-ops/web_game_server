@@ -33,7 +33,7 @@ public class CityArmyController {
     }
 
     @GetMapping("/api/cities/{cityId}/battlefield")
-    CityArmyService.Battlefield city(@PathVariable String cityId) { return armies.city(cityId); }
+    CityArmyService.Battlefield city(@AuthenticationPrincipal GamePrincipal p,@PathVariable String cityId) { return armies.cityForViewer(cityId,p==null?null:p.userId()); }
     @GetMapping("/api/armies")
     List<CityArmy> own(@AuthenticationPrincipal GamePrincipal p) { return armies.own(p.userId()); }
     @PostMapping("/api/armies")

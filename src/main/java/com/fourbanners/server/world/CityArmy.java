@@ -23,6 +23,7 @@ public class CityArmy {
     public double food;
     public String side;
     public boolean foodDepleted;
+    public boolean strengthHidden;
     public List<Slot> slots = new ArrayList<>();
     public String destinationCityId;
     public Integer targetX;

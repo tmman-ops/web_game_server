@@ -52,6 +52,19 @@ public class CityArmyService {
     }
 
     @Transactional
+    public Battlefield cityForViewer(String cityId,Long userId) {
+        Battlefield field=city(cityId);
+        String country=userId==null?null:jdbc.queryForObject("SELECT country_id FROM player_state WHERE user_id=?",String.class,userId);
+        String owner=requireCity(cityId).countryId();
+        if(owner!=null && !owner.equals(country) && !field.mode().equals("BATTLE")) {
+            for(CityArmy a:field.armies()) {
+                a.strengthHidden=true;a.slots=List.of();a.food=0;a.attack=0;a.speed=0;a.leadership=0;a.foodDepleted=false;
+            }
+        }
+        return field;
+    }
+
+    @Transactional
     public Battlefield city(String cityId) {
         lockCommands();
         WorldService.CityDto city = requireCity(cityId);

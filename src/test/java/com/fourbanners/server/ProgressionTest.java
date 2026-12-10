@@ -15,8 +15,11 @@ class ProgressionTest {
         assertThat(Progression.level(299,100)).isEqualTo(2);
         assertThat(Progression.level(300,100)).isEqualTo(3);
         assertThat(Progression.nextKills(3,100)).isEqualTo(700);
-        assertThat(Progression.level(14999,5000)).isEqualTo(2);
-        assertThat(Progression.level(15000,5000)).isEqualTo(3);
+        assertThat(Progression.PLAYER_BASE).isEqualTo(2500);
+        assertThat(Progression.level(2499,Progression.PLAYER_BASE)).isEqualTo(1);
+        assertThat(Progression.level(2500,Progression.PLAYER_BASE)).isEqualTo(2);
+        assertThat(Progression.level(7499,Progression.PLAYER_BASE)).isEqualTo(2);
+        assertThat(Progression.level(7500,Progression.PLAYER_BASE)).isEqualTo(3);
         var leader=new PlayerState.Leader();leader.level=1;leader.attack=40;leader.speed=30;leader.leadership=50;
         leader.attackGrowth=.6;leader.speedGrowth=1.2;leader.leadershipGrowth=2.5;
         Progression.credit(leader,100);Progression.credit(leader,200);
