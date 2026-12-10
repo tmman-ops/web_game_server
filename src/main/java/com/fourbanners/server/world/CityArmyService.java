@@ -273,6 +273,59 @@ public class CityArmyService {
             a.arrivesAt = a.departsAt.plusSeconds(b.rules().travelSecondsPerRoute().getOrDefault(a.type, 120));
         });
     }
+    public record Supplies(String landId, List<CityArmy.Slot> slots, Double food) { }
+
+    /** Exchange only this owner's local reserves with a stationary, non-combat army. */
+    @Transactional
+    public List<CityArmy> supplies(long userId, String id, Supplies request) {
+        Balance b = balances.current();
+        lockCommands();
+        PlayerStateStore.Locked p = requirePlayer(userId);
+        CityArmy a = lockArmy(userId, id);
+        idle(a);
+        friendly(p.countryId(), a.cityId);
+        if (request == null || request.slots() == null || request.slots().size() != 5
+                || request.food() == null || !Double.isFinite(request.food())
+                || request.food() < 0 || request.food() > 1_000_000_000L) {
+            throw ApiException.badRequest("INVALID_FORMATION", "Choose five slots and a nonnegative food amount.");
+        }
+        Production.settle(p.state(), b, world.multipliers(), clock.instant());
+        PlayerState.Land land = ownLand(p.state(), request.landId());
+        if (!land.cityId.equals(a.cityId)) throw ApiException.badRequest("WRONG_CITY", "Use your land in this city.");
+        long[] delta = new long[5];
+        long total = 0;
+        for (CityArmy.Slot slot : request.slots()) {
+            if (slot == null || slot.tier() < 1 || slot.tier() > 4 || slot.count() < 0 || slot.count() > 100_000)
+                throw ApiException.badRequest("INVALID_FORMATION", "Each slot needs a tier 1–4 and nonnegative soldier count.");
+            delta[slot.tier()] += slot.count();
+            total += slot.count();
+        }
+        if (total == 0 || total > (long) a.leadership * 20)
+            throw ApiException.conflict("LEADERSHIP_LIMIT", "Choose soldiers within this leader's capacity.");
+        for (CityArmy.Slot slot : a.slots) delta[slot.tier()] -= slot.count();
+        double remainingFood = land.food + a.food - request.food();
+        if (remainingFood < -1e-6) throw ApiException.conflict("INSUFFICIENT_RESOURCES", "Not enough food.");
+        if (remainingFood > Production.capacity(land, b) + 1e-6)
+            throw ApiException.conflict("STORAGE_FULL", "Make room for the returned food first.");
+        for (int tier = 1; tier <= 4; tier++) {
+            final int t = tier;
+            PlayerState.SoldierStack stock = land.soldiers.stream()
+                    .filter(v -> v.type.equals(a.type) && v.tier == t).findFirst().orElse(null);
+            long remaining = (stock == null ? 0 : stock.count) - delta[t];
+            if (remaining < 0) throw ApiException.conflict("INSUFFICIENT_SOLDIERS", "Not enough soldiers in this city.");
+            if (stock != null) stock.count = remaining;
+            else if (remaining > 0) land.soldiers.add(new PlayerState.SoldierStack(a.type, t, remaining));
+        }
+        land.soldiers.removeIf(v -> v.count == 0);
+        land.food = Math.max(0, remainingFood);
+        a.food = request.food();
+        a.foodDepleted = a.food <= 0;
+        a.slots = new ArrayList<>(request.slots());
+        jdbc.update("UPDATE army SET state=?::jsonb WHERE id=?::uuid", write(a), a.id);
+        players.save(userId, p.state());
+        return own(userId);
+    }
+
     @Transactional
     public List<CityArmy> disband(long userId, String id, String landId) {
         Balance b = balances.current();

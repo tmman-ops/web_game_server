@@ -107,7 +107,7 @@ public record Balance(
             Map<String, Integer> travelSecondsPerRoute) {
 
         public static Rules defaults() {
-            return new Rules(2, 10, 10, 4, 60, 2, List.of(1L, 2L, 2L, 4L), 60, 0.1, travel());
+            return new Rules(2, 10, 10, 4, 60, 5, List.of(1L, 2L, 2L, 4L), 60, 0.1, travel());
         }
 
         /**

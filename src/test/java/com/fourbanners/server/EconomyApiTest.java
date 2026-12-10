@@ -627,24 +627,24 @@ class EconomyApiTest extends IntegrationTestBase {
 
         JsonNode after = c.post(path, Map.of("type", "INFANTRY", "tier", 1, "count", 10)).body();
         assertThat(after.at("/lands/0/soldiers").size()).isZero();
-        assertThat(before.at("/lands/0/wood").asLong() - after.at("/lands/0/wood").asLong()).isEqualTo(6);
-        assertThat(before.at("/lands/0/iron").asLong() - after.at("/lands/0/iron").asLong()).isEqualTo(4);
-        assertThat(before.at("/lands/0/food").asLong() - after.at("/lands/0/food").asLong()).isEqualTo(10);
+        assertThat(before.at("/lands/0/wood").asLong() - after.at("/lands/0/wood").asLong()).isEqualTo(18);
+        assertThat(before.at("/lands/0/iron").asLong() - after.at("/lands/0/iron").asLong()).isEqualTo(12);
+        assertThat(before.at("/lands/0/food").asLong() - after.at("/lands/0/food").asLong()).isEqualTo(30);
         JsonNode job = after.at("/jobs/0");
         assertThat(job.get("kind").asText()).isEqualTo("TRAIN");
         assertThat(job.get("type").asText()).isEqualTo("INFANTRY");
         assertThat(job.get("tier").asInt()).isEqualTo(1);
         assertThat(job.get("count").asInt()).isEqualTo(10);
         assertThat(job.get("slot").isNull()).isTrue();
-        assertThat(job.get("wood").asLong()).isEqualTo(6);
+        assertThat(job.get("wood").asLong()).isEqualTo(18);
         assertThat(Instant.parse(job.get("startedAt").asText())).isEqualTo(t0);
-        assertThat(Instant.parse(job.get("finishesAt").asText())).isEqualTo(t0.plusSeconds(10));
+        assertThat(Instant.parse(job.get("finishesAt").asText())).isEqualTo(t0.plusSeconds(50));
 
         // A second batch of the same troop type starts when the first finishes.
         JsonNode queued = c.post(path, Map.of("type", "INFANTRY", "tier", 1, "count", 5)).body();
         JsonNode second = queued.at("/jobs/1");
-        assertThat(Instant.parse(second.get("startedAt").asText())).isEqualTo(t0.plusSeconds(10));
-        assertThat(Instant.parse(second.get("finishesAt").asText())).isEqualTo(t0.plusSeconds(15));
+        assertThat(Instant.parse(second.get("startedAt").asText())).isEqualTo(t0.plusSeconds(50));
+        assertThat(Instant.parse(second.get("finishesAt").asText())).isEqualTo(t0.plusSeconds(75));
 
         // Tier 2 must be invented first; tier 3 additionally needs a level-10 barracks (checked first).
         assertThat(c.post(path, Map.of("type", "INFANTRY", "tier", 2, "count", 1)).code()).isEqualTo("INVENTION_REQUIRED");
@@ -658,22 +658,22 @@ class EconomyApiTest extends IntegrationTestBase {
         assertThat(c.post(path, Map.of("type", "INFANTRY", "tier", 1, "count", 1000)).code()).isEqualTo("INSUFFICIENT_RESOURCES");
         assertThat(me(c)).isEqualTo(queued);
 
-        clock.advance(Duration.ofSeconds(10));
+        clock.advance(Duration.ofSeconds(50));
         JsonNode first = me(c);
         assertThat(first.at("/lands/0/soldiers/0/count").asLong()).isEqualTo(10);
         assertThat(first.get("jobs").size()).isEqualTo(1);
-        clock.advance(Duration.ofSeconds(5));
+        clock.advance(Duration.ofSeconds(25));
         JsonNode both = me(c);
         assertThat(both.at("/lands/0/soldiers/0/count").asLong()).isEqualTo(15);
         assertThat(both.get("jobs").size()).isZero();
 
-        // A higher barracks level speeds training up: ceil(1 s x 5 x 1 / level 2) = 3 s.
+        // A higher barracks level speeds training up: ceil(5 s x 5 x 1 / level 2) = 13 s.
         buildAndWait(c, land, 2, "INFANTRY_BARRACKS");
         assertThat(c.post(path, Map.of("type", "INFANTRY", "tier", 2, "count", 1)).code())
                 .as("barracks level does not unlock tiers").isEqualTo("INVENTION_REQUIRED");
         Instant t1 = clock.instant();
         JsonNode faster = c.post(path, Map.of("type", "INFANTRY", "tier", 1, "count", 5)).body();
-        assertThat(Instant.parse(faster.at("/jobs/0/finishesAt").asText())).isEqualTo(t1.plusSeconds(3));
+        assertThat(Instant.parse(faster.at("/jobs/0/finishesAt").asText())).isEqualTo(t1.plusSeconds(13));
         JsonNode done = waitForJobs(c);
         JsonNode soldiers = done.at("/lands/0/soldiers");
         assertThat(soldiers.size()).isEqualTo(1);
@@ -713,9 +713,9 @@ class EconomyApiTest extends IntegrationTestBase {
         var response=c.post("/api/lands/"+land+"/train",Map.of("type","INFANTRY","tier",1,"count",3));
         assertThat(response.status()).isEqualTo(200);
         var after=response.body();
-        assertThat(before.at("/lands/0/wood").asLong()-after.at("/lands/0/wood").asLong()).isEqualTo(2);
-        assertThat(before.at("/lands/0/iron").asLong()-after.at("/lands/0/iron").asLong()).isEqualTo(2);
-        assertThat(before.at("/lands/0/food").asLong()-after.at("/lands/0/food").asLong()).isEqualTo(3);
+        assertThat(before.at("/lands/0/wood").asLong()-after.at("/lands/0/wood").asLong()).isEqualTo(6);
+        assertThat(before.at("/lands/0/iron").asLong()-after.at("/lands/0/iron").asLong()).isEqualTo(4);
+        assertThat(before.at("/lands/0/food").asLong()-after.at("/lands/0/food").asLong()).isEqualTo(9);
     }
 
     private static List<String> invented(JsonNode me, int land) {
@@ -807,12 +807,12 @@ class EconomyApiTest extends IntegrationTestBase {
         assertThat(again.code()).isEqualTo("ALREADY_INVENTED");
         assertThat(me(c)).isEqualTo(researched);
 
-        // Tier 2 trains at the bundled cost; time = ceil(1 s x 5 x 2 / barracks level 3) = 4 s.
+        // Tier 2 trains at the bundled cost; time = ceil(5 s x 5 x 2 / barracks level 3) = 17 s.
         Instant trainStart = clock.instant();
         JsonNode trained = c.post(train, Map.of("type", "INFANTRY", "tier", 2, "count", 5)).body();
         assertCharged(researched, trained, unitCost(catalog, "INFANTRY", 2), 5);
         assertThat(trained.at("/jobs/0/tier").asInt()).isEqualTo(2);
-        assertThat(Instant.parse(trained.at("/jobs/0/finishesAt").asText())).isEqualTo(trainStart.plusSeconds(4));
+        assertThat(Instant.parse(trained.at("/jobs/0/finishesAt").asText())).isEqualTo(trainStart.plusSeconds(17));
         JsonNode withT2 = waitForJobs(c);
         boolean hasT2 = false;
         for (JsonNode st : withT2.at("/lands/0/soldiers")) {
@@ -842,8 +842,8 @@ class EconomyApiTest extends IntegrationTestBase {
         Instant t3Start = clock.instant();
         JsonNode elite = c.post(train, Map.of("type", "INFANTRY", "tier", 3, "count", 2)).body();
         assertCharged(maxed, elite, unitCost(catalog, "INFANTRY", 3), 2);
-        // ceil(2 s x 2 x 2 / level 10) = 1 s.
-        assertThat(Instant.parse(elite.at("/jobs/0/finishesAt").asText())).isEqualTo(t3Start.plusSeconds(1));
+        // ceil(5 s x 2 x 2 / level 10) = 2 s.
+        assertThat(Instant.parse(elite.at("/jobs/0/finishesAt").asText())).isEqualTo(t3Start.plusSeconds(2));
 
         // Research belongs to the land: a new land knows nothing and has no technology building.
         clock.advance(Duration.ofHours(12));

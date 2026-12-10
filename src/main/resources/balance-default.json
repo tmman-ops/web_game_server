@@ -20,22 +20,22 @@
   },
   "units": {
     "INFANTRY": { "tiers": [
-      { "money": 0, "wood": 0.6, "iron": 0.4, "food": 1 },
-      { "money": 0, "wood": 2.4, "iron": 2, "food": 3.6 },
-      { "money": 0, "wood": 4, "iron": 4, "food": 6 },
-      { "money": 0, "wood": 12.8, "iron": 14.4, "food": 19.2 }
+      { "money": 0, "wood": 1.8, "iron": 1.2, "food": 3 },
+      { "money": 0, "wood": 7.2, "iron": 6, "food": 10.8 },
+      { "money": 0, "wood": 12, "iron": 12, "food": 18 },
+      { "money": 0, "wood": 38.4, "iron": 43.2, "food": 57.6 }
     ] },
     "CAVALRY": { "tiers": [
-      { "money": 0, "wood": 0.8, "iron": 0.8, "food": 1.6 },
-      { "money": 0, "wood": 3.2, "iron": 3.6, "food": 5.6 },
-      { "money": 0, "wood": 5.2, "iron": 6.4, "food": 8.8 },
-      { "money": 0, "wood": 16, "iron": 20.8, "food": 27.2 }
+      { "money": 0, "wood": 2.4, "iron": 2.4, "food": 4.8 },
+      { "money": 0, "wood": 9.6, "iron": 10.8, "food": 16.8 },
+      { "money": 0, "wood": 15.6, "iron": 19.2, "food": 26.4 },
+      { "money": 0, "wood": 48, "iron": 62.4, "food": 81.6 }
     ] },
     "ARCHER": { "tiers": [
-      { "money": 0, "wood": 1.2, "iron": 0.2, "food": 0.8 },
-      { "money": 0, "wood": 4.4, "iron": 1.2, "food": 3.2 },
-      { "money": 0, "wood": 7.2, "iron": 2.8, "food": 5.2 },
-      { "money": 0, "wood": 22.4, "iron": 9.6, "food": 16 }
+      { "money": 0, "wood": 3.6, "iron": 0.6, "food": 2.4 },
+      { "money": 0, "wood": 13.2, "iron": 3.6, "food": 9.6 },
+      { "money": 0, "wood": 21.6, "iron": 8.4, "food": 15.6 },
+      { "money": 0, "wood": 67.2, "iron": 28.8, "food": 48 }
     ] }
   },
   "starter": {
@@ -79,7 +79,7 @@
     "militaryMaxLevel": 10,
     "otherMaxLevel": 4,
     "buildingSecondsPerLevel": 60,
-    "trainingSecondsPerSoldier": 1,
+    "trainingSecondsPerSoldier": 5,
     "trainingTimeFactorByTier": [1, 2, 2, 4],
     "transferSecondsPerRoute": 60,
     "transferMoneyPerResource": 0.1,

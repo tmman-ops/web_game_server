@@ -275,7 +275,7 @@ class RestartPersistenceTest {
         execute("INSERT INTO battle(city_id,status,checkpoint) VALUES ('away','RUNNING','{\"keep\":true}')");
         execute("INSERT INTO balance_state(id,balance,loaded_at) VALUES(1,'{\"units\":{\"INFANTRY\":{\"tiers\":[{\"money\":1,\"wood\":11,\"iron\":2,\"food\":5}]}}}',now())");
         String armyBefore=query("SELECT state::text FROM army");
-        Flyway.configure().dataSource(TestDb.URL,TestDb.USERNAME,TestDb.PASSWORD).schemas(schema).defaultSchema(schema).load().migrate();
+        Flyway.configure().dataSource(TestDb.URL,TestDb.USERNAME,TestDb.PASSWORD).schemas(schema).defaultSchema(schema).target("19").load().migrate();
         var result=MAPPER.readTree(query("SELECT state::text FROM player_state"));
         assertThat(result.at("/lands/0/soldiers/0/count").asLong()).isEqualTo(79); // 7×5 + 11×4
         assertThat(result.at("/lands/0/soldiers/1/count").asLong()).isEqualTo(12);
@@ -288,7 +288,16 @@ class RestartPersistenceTest {
         assertThat(query("SELECT armies->0->>'count' FROM city_garrison")).isEqualTo("2000");
         assertThat(query("SELECT checkpoint->>'keep' FROM battle")).isEqualTo("true");
         assertThat(MAPPER.readTree(query("SELECT balance::text FROM balance_state")).at("/units/INFANTRY/tiers/0/wood").asDouble()).isEqualTo(2.2);
+        execute("UPDATE balance_state SET balance=jsonb_set(balance,'{rules}','{\"trainingSecondsPerSoldier\":7,\"buildingSecondsPerLevel\":61}')");
         Flyway.configure().dataSource(TestDb.URL,TestDb.USERNAME,TestDb.PASSWORD).schemas(schema).defaultSchema(schema).load().migrate();
+        assertThat(MAPPER.readTree(query("SELECT state::text FROM player_state"))).isEqualTo(result);
+        var balance=MAPPER.readTree(query("SELECT balance::text FROM balance_state"));
+        assertThat(balance.at("/units/INFANTRY/tiers/0/wood").asDouble()).isEqualTo(6.6);
+        assertThat(balance.at("/rules/trainingSecondsPerSoldier").asInt()).isEqualTo(35);
+        assertThat(balance.at("/rules/buildingSecondsPerLevel").asInt()).isEqualTo(61);
+        assertThat(query("SELECT state::text FROM army")).isEqualTo(armyBefore);
+        Flyway.configure().dataSource(TestDb.URL,TestDb.USERNAME,TestDb.PASSWORD).schemas(schema).defaultSchema(schema).load().migrate();
+        assertThat(MAPPER.readTree(query("SELECT balance::text FROM balance_state"))).isEqualTo(balance);
         assertThat(MAPPER.readTree(query("SELECT state::text FROM player_state"))).isEqualTo(result);
     }
 
@@ -313,7 +322,7 @@ class RestartPersistenceTest {
         try (ConfigurableApplicationContext app = start(null)) {
             JsonNode catalog = new ApiClient(port(app)).get("/api/catalog").body();
             assertThat(catalog.get("landCost").asLong()).as("stored values kept, not bundled defaults").isEqualTo(777);
-            assertThat(catalog.get("revision").asLong()).isEqualTo(3);
+            assertThat(catalog.get("revision").asLong()).isEqualTo(4);
             assertThat(catalog.at("/rules/resourceMaxLevel").asInt()).isEqualTo(10);
             assertThat(catalog.at("/rules/militaryMaxLevel").asInt()).isEqualTo(10);
         }

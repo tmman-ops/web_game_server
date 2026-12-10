@@ -17,6 +17,12 @@ public class CityArmyController {
     public record Destination(String cityId) { }
     public record Disband(String landId) { }
 
+    @PostMapping("/api/armies/{id}/supplies")
+    List<CityArmy> supplies(@AuthenticationPrincipal GamePrincipal p, @PathVariable String id,
+                           @RequestBody CityArmyService.Supplies body) {
+        return armies.supplies(p.userId(), id, body);
+    }
+
     @PostMapping("/api/armies/attack-plan")
     CityArmyService.AttackPlan plan(@AuthenticationPrincipal GamePrincipal p, @RequestBody CityArmyService.AttackRequest body) {
         return armies.planAttack(p.userId(),body,false);

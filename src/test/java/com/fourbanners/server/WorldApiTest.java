@@ -192,8 +192,8 @@ class WorldApiTest extends IntegrationTestBase {
             assertThat(b.get("cost").has("money")).isTrue();
         }
         assertThat(types).contains("TECHNOLOGY", "WAREHOUSE", "INFANTRY_BARRACKS");
-        // All tiers cost one fifth of their previous resource amounts.
-        double[][] infantry = {{0.6, 0.4, 1}, {2.4, 2, 3.6}, {4, 4, 6}, {12.8, 14.4, 19.2}};
+        // Training prices include the threefold increase after the earlier one-fifth reduction.
+        double[][] infantry = {{1.8, 1.2, 3}, {7.2, 6, 10.8}, {12, 12, 18}, {38.4, 43.2, 57.6}};
         for (JsonNode u : cat.get("units")) {
             if (u.get("type").asText().equals("INFANTRY")) {
                 double[] expected = infantry[u.get("tier").asInt() - 1];

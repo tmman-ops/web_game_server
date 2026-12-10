@@ -24,6 +24,60 @@ class CityArmyApiTest extends IntegrationTestBase {
     @Autowired com.fourbanners.server.battle.BattleService battles;
 
     @Test
+    void editingArmyExchangesLocalReservesAtomicallyAndPreservesEmptySlots() throws Exception {
+        var c = player("supplies");
+        var me = c.get("/api/me").body();
+        long user = me.at("/player/id").asLong();
+        String home = me.at("/lands/0/cityId").asText(), land = me.at("/lands/0/id").asText();
+        assertThat(c.post("/api/leaders/recruit", Map.of("cityId", home)).status()).isEqualTo(200);
+        var state = mapper.readValue(jdbc.queryForObject("SELECT state::text FROM player_state WHERE user_id=?", String.class, user),
+                com.fourbanners.server.economy.PlayerState.class);
+        state.lands.getFirst().food = 100;
+        state.lands.getFirst().soldiers = new java.util.ArrayList<>(List.of(
+                new com.fourbanners.server.economy.PlayerState.SoldierStack("INFANTRY", 1, 14),
+                new com.fourbanners.server.economy.PlayerState.SoldierStack("INFANTRY", 2, 9)));
+        jdbc.update("UPDATE player_state SET state=?::jsonb WHERE user_id=?", mapper.writeValueAsString(state), user);
+        var formed = c.post("/api/armies", Map.of("landId",land,"leaderId",state.leaders.getFirst().id,"type","INFANTRY",
+                "slots",List.of(new CityArmy.Slot(1,3),new CityArmy.Slot(2,2)),"food",10,"x",3,"y",7));
+        assertThat(formed.status()).isEqualTo(200);
+        String id = formed.body().at("/0/id").asText(), path = "/api/armies/"+id+"/supplies";
+        var slots = List.of(new CityArmy.Slot(1,5),new CityArmy.Slot(1,0),new CityArmy.Slot(2,4),new CityArmy.Slot(1,2),new CityArmy.Slot(1,0));
+        var request = Map.of("landId",land,"slots",slots,"food",17.5);
+        assertThat(player("supplyOther").post(path,request).status()).isEqualTo(404);
+        var edited = c.post(path,request);
+        assertThat(edited.status()).as(edited.body().toString()).isEqualTo(200);
+        var army = edited.body().get(0);
+        for (String key : List.of("id","leaderId","type","cityId","x","y","leadership","stationedAt"))
+            assertThat(army.get(key)).as(key).isEqualTo(formed.body().get(0).get(key));
+        assertThat(mapper.treeToValue(army.get("slots"), CityArmy.Slot[].class)).containsExactlyElementsOf(slots);
+        assertThat(army.get("food").asDouble()).isEqualTo(17.5);
+        var after = c.get("/api/me").body();
+        assertThat(after.at("/lands/0/food").asLong()).isEqualTo(82); // Public balances display whole units.
+        assertThat(jdbc.queryForObject("SELECT (state#>>'{lands,0,food}')::numeric FROM player_state WHERE user_id=?", Double.class, user)).isEqualTo(82.5);
+        assertThat(after.at("/lands/0/soldiers/0/count").asLong()).isEqualTo(7);
+        assertThat(after.at("/lands/0/soldiers/1/count").asLong()).isEqualTo(5);
+        // Repeating the desired state must not deduct anything twice.
+        assertThat(c.post(path,request).status()).isEqualTo(200);
+        assertThat(c.get("/api/me").body()).isEqualTo(after);
+        assertThat(c.post(path,Map.of("landId",land,"slots",slots,"food",101)).code()).isEqualTo("INSUFFICIENT_RESOURCES");
+        var tooMany = List.of(new CityArmy.Slot(1,1),new CityArmy.Slot(2,10),new CityArmy.Slot(1,0),new CityArmy.Slot(1,0),new CityArmy.Slot(1,0));
+        assertThat(c.post(path,Map.of("landId",land,"slots",tooMany,"food",0)).code()).isEqualTo("INSUFFICIENT_SOLDIERS");
+        var overCapacity = List.of(new CityArmy.Slot(1,100000),new CityArmy.Slot(1,0),new CityArmy.Slot(1,0),new CityArmy.Slot(1,0),new CityArmy.Slot(1,0));
+        assertThat(c.post(path,Map.of("landId",land,"slots",overCapacity,"food",0)).code()).isEqualTo("LEADERSHIP_LIMIT");
+        assertThat(c.get("/api/me").body()).isEqualTo(after);
+        assertThat(c.get("/api/armies").body().get(0)).isEqualTo(army);
+        assertThat(c.post(path,Map.of("landId",land,"slots",slots,"food",2.25)).status()).isEqualTo(200);
+        assertThat(c.get("/api/me").body().at("/lands/0/food").asLong()).isEqualTo(97);
+        assertThat(jdbc.queryForObject("SELECT (state#>>'{lands,0,food}')::numeric FROM player_state WHERE user_id=?", Double.class, user)).isEqualTo(97.75);
+        assertThat(c.post("/api/armies/"+id+"/position",Map.of("x",4,"y",7)).status()).isEqualTo(200);
+        assertThat(c.post(path,request).code()).isEqualTo("ARMY_MOVING");
+        clock.advance(Duration.ofSeconds(1));
+        jdbc.update("INSERT INTO battle(city_id,status) VALUES (?,'RUNNING')",home);
+        try { assertThat(c.post(path,request).code()).isEqualTo("ARMY_IN_BATTLE"); }
+        finally { jdbc.update("DELETE FROM battle WHERE city_id=? AND status='RUNNING'",home); }
+    }
+
+    @Test
     void waitingArmyDefendsAndCancelsItsFutureDeparture() throws Exception {
         ApiClient c=player("waiting");var me=c.get("/api/me").body();
         long user=me.at("/player/id").asLong();String home=me.at("/lands/0/cityId").asText();
@@ -137,7 +191,7 @@ class CityArmyApiTest extends IntegrationTestBase {
         assertThat(c.post("/api/lands/" + land + "/build", Map.of("slot", 2, "type", "INFANTRY_BARRACKS")).status()).isEqualTo(200);
         clock.advance(Duration.ofSeconds(60));
         assertThat(c.post("/api/lands/" + land + "/train", Map.of("type", "INFANTRY", "tier", 1, "count", 7)).status()).isEqualTo(200);
-        clock.advance(Duration.ofSeconds(14));
+        clock.advance(Duration.ofSeconds(35));
         Map<String, Object> formation = Map.of("landId", land, "leaderId", leader, "type", "INFANTRY",
                 "slots", List.of(Map.of("tier", 1, "count", 2), Map.of("tier", 1, "count", 5)),
                 "food", 0, "x", 3, "y", 7);
