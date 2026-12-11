@@ -47,13 +47,18 @@ public class EconomyService {
     private final BalanceService balances;
     private final WorldService world;
     private final Clock clock;
+    private final org.springframework.jdbc.core.JdbcTemplate jdbc;
+    private final HeroCatalog heroes;
     private volatile Map<String, List<String>> adjacency;
 
-    public EconomyService(PlayerStateStore store, BalanceService balances, WorldService world, Clock clock) {
+    public EconomyService(PlayerStateStore store, BalanceService balances, WorldService world, Clock clock,
+                          org.springframework.jdbc.core.JdbcTemplate jdbc, HeroCatalog heroes) {
         this.store = store;
         this.balances = balances;
         this.world = world;
         this.clock = clock;
+        this.jdbc = jdbc;
+        this.heroes = heroes;
     }
 
     /** Builds the starting state for a brand-new account (the only time starter assets are granted). */
@@ -175,7 +180,9 @@ public class EconomyService {
                 throw ApiException.conflict("RECRUIT_COOLDOWN", "Recruitment is on cooldown until " + s.recruitAvailableAt + ".");
             }
             spend(s, null, new Balance.Cost(b.recruitCost(), 0, 0, 0));
-            s.leaders.add(LeaderGenerator.roll(b, ThreadLocalRandom.current(), now, city.id()));
+            var leader=LeaderGenerator.roll(b, ThreadLocalRandom.current(), now, city.id());
+            heroes.apply(leader,ThreadLocalRandom.current());
+            s.leaders.add(leader);
             s.recruitAvailableAt = now.plusSeconds(b.recruitCooldownSeconds());
         });
     }
@@ -330,6 +337,30 @@ public class EconomyService {
 
     // --- helpers -------------------------------------------------------------------------
 
+    @Transactional
+    public MeResponse dismissLeader(long userId, String leaderId) {
+        return mutate(userId, op -> {
+            if (jdbc.queryForObject("SELECT count(*) FROM army WHERE user_id=? AND leader_id=?",Integer.class,userId,leaderId)>0)
+                throw ApiException.conflict("LEADER_DEPLOYED","Disband the leader's army before dismissing them.");
+            if (!op.state().leaders.removeIf(l -> l.id.equals(leaderId)))
+                throw ApiException.notFound("LEADER_NOT_FOUND","Leader not found.");
+        });
+    }
+
+    @Transactional
+    public MeResponse abandonLand(long userId, String landId) {
+        balances.current();
+        jdbc.queryForObject("SELECT pg_advisory_xact_lock(1178752084)::text",String.class);
+        return mutate(userId, op -> {
+            var land=ownLand(op.state(),landId);
+            if (jdbc.queryForObject("SELECT count(*) FROM battle WHERE city_id=? AND status='RUNNING'",Integer.class,land.cityId)>0)
+                throw ApiException.conflict("CITY_IN_BATTLE","Cannot abandon land during battle.");
+            if (land.soldiers.stream().anyMatch(s->s.count>0) || op.state().jobs.stream().anyMatch(j->landId.equals(j.landId)||landId.equals(j.targetLandId)))
+                throw ApiException.conflict("LAND_IN_USE","Remove reserve soldiers and finish all jobs and transfers first.");
+            op.state().lands.remove(land);
+        });
+    }
+
     /** Everything a command needs, read under the locks of one transaction. */
     private record Op(PlayerStateStore.Locked ctx, PlayerState state, Balance balance, Instant now) {
     }
@@ -399,6 +430,9 @@ public class EconomyService {
         }
         return -1;
     }
+
+    /** Called under the season maintenance barrier after the new world is committed. */
+    public void clearRouteCache() { adjacency=null; }
 
     private Map<String, List<String>> adjacency() {
         Map<String, List<String>> adj = adjacency;

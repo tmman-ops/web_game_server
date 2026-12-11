@@ -43,6 +43,11 @@ final class LeaderGenerator {
         l.name = s[0] + " " + g[0];
         l.nameZh = s[1] + g[1];
         l.rarity = rarity;
+        if (HistoricalLeaderNames.applies(rarity)) {
+            var name = HistoricalLeaderNames.NAMES.get(rnd.nextInt(HistoricalLeaderNames.NAMES.size()));
+            l.name = name.english();
+            l.nameZh = name.chinese();
+        }
         l.level = 1;
         l.attack = stat(rnd, p);
         l.speed = stat(rnd, p);

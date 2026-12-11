@@ -17,9 +17,11 @@ public class BattleSettlementService {
     private final PlayerStateStore players;
     private final BalanceService balances;
     private final Clock clock;
+    private final CityDefenseService defenses;
     private final com.fasterxml.jackson.databind.ObjectMapper mapper;
     public BattleSettlementService(JdbcTemplate jdbc,CityArmyService armies,WorldService world,
-            PlayerStateStore players,BalanceService balances,Clock clock,com.fasterxml.jackson.databind.ObjectMapper mapper) {
+            PlayerStateStore players,BalanceService balances,Clock clock,com.fasterxml.jackson.databind.ObjectMapper mapper,CityDefenseService defenses) {
+        this.defenses=defenses;
         this.jdbc=jdbc;this.armies=armies;this.world=world;this.players=players;this.balances=balances;this.clock=clock;
         this.mapper=mapper;
     }
@@ -93,6 +95,7 @@ public class BattleSettlementService {
             jdbc.update("UPDATE city SET country_id=?,neutral_soldiers=0 WHERE id=?",winner,cityId);
             jdbc.update("DELETE FROM city_garrison WHERE city_id=?",cityId);
         }
+        defenses.battleEnded(cityId,captured);
         for (CityArmy a : java.util.stream.Stream.concat(c.state.armies.stream(),c.state.pending.stream()).toList())
             if (!a.countryId.equals(winner) && a.ownerId != null) returnHome(a);
     }
@@ -109,6 +112,7 @@ public class BattleSettlementService {
         }
         if (destination == null) { jdbc.update("DELETE FROM army WHERE id=?::uuid",a.id); return; }
         a.destinationCityId=destination; a.targetX=10; a.targetY=10; a.departsAt=clock.instant();
+        a.marchRoute.clear(); a.nextHopAt=null;
         a.arrivesAt=a.departsAt.plusSeconds((long)distance.get(destination)*balances.current().rules().travelSecondsPerRoute().get(a.type));
         a.foodDepleted=false; armies.saveArmy(a);
     }

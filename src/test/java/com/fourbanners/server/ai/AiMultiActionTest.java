@@ -28,12 +28,136 @@ class AiMultiActionTest extends IntegrationTestBase {
     @Autowired com.fourbanners.server.economy.PlayerStateStore states;
     @Autowired com.fourbanners.server.world.CityArmyService armies;
     @Autowired com.fourbanners.server.world.WorldService world;
+    @Autowired com.fourbanners.server.alliance.AllianceService alliances;
 
     @AfterEach
     void removeBots() {
         jdbc.update("DELETE FROM army WHERE user_id IN (SELECT id FROM game_user WHERE is_bot)");
         jdbc.update("DELETE FROM player_state WHERE user_id IN (SELECT id FROM game_user WHERE is_bot)");
         jdbc.update("DELETE FROM game_user WHERE is_bot");
+    }
+
+    @Test
+    void allianceLeaderCanActAloneButKeepsCommitmentsAndDefendsFirst() throws Exception {
+        pilot.initializePopulation(1);
+        long bot=jdbc.queryForObject("SELECT user_id FROM ai_bot WHERE ordinal=1",Long.class);
+        var me=economy.project(bot);String home=me.lands().getFirst().cityId(),country=me.player().countryId();
+        var road=world.world().routes().stream().filter(r->r.from().equals(home)||r.to().equals(home)).findFirst().orElseThrow();
+        String target=road.from().equals(home)?road.to():road.from();
+        String oldCountry=world.city(target).countryId();
+        long group=jdbc.queryForObject("INSERT INTO alliance(name,country_id,leader_id) VALUES ('Solo test',?,?) RETURNING id",Long.class,country,bot);
+        jdbc.update("INSERT INTO alliance_member(user_id,alliance_id) VALUES (?,?)",bot,group);
+        var army=new com.fourbanners.server.world.CityArmy();
+        army.id=java.util.UUID.randomUUID().toString();army.leaderId="solo-leader";army.ownerId=""+bot;
+        army.cityId=home;army.countryId=country;army.type="INFANTRY";army.attack=100;army.food=50;
+        var supplyState=states.load(bot);supplyState.lands.forEach(l->l.food=0);states.save(bot,supplyState);
+        army.slots=com.fourbanners.server.world.CityArmy.distribute(1,500);
+        var guard=new com.fourbanners.server.world.CityArmy();
+        guard.id="solo-guard";guard.countryId="neutral";guard.cityId=target;guard.type="INFANTRY";guard.attack=100;
+        guard.slots=com.fourbanners.server.world.CityArmy.distribute(1,10);
+        try {
+            jdbc.update("UPDATE city SET country_id=null WHERE id=?",target);
+            jdbc.update("INSERT INTO city_garrison(city_id,armies) VALUES (?,?::jsonb) ON CONFLICT(city_id) DO UPDATE SET armies=excluded.armies",target,mapper.writeValueAsString(List.of(guard)));
+            jdbc.update("INSERT INTO army(id,user_id,leader_id,city_id,state) VALUES (?::uuid,?,?,?,?::jsonb)",army.id,bot,army.leaderId,home,mapper.writeValueAsString(army));
+            assertThat(preview(bot).path("actions").findValuesAsText("kind")).contains("ATTACK");
+            army.food=49.9;jdbc.update("UPDATE army SET state=?::jsonb WHERE id=?::uuid",mapper.writeValueAsString(army),army.id);
+            assertThat(preview(bot).path("actions").findValuesAsText("kind")).doesNotContain("ATTACK","MARCH");
+            army.food=75;army.slots=com.fourbanners.server.world.CityArmy.distribute(1,499);
+            jdbc.update("UPDATE army SET state=?::jsonb WHERE id=?::uuid",mapper.writeValueAsString(army),army.id);
+            assertThat(preview(bot).path("actions").findValuesAsText("kind")).doesNotContain("ATTACK","MARCH");
+            army.slots=com.fourbanners.server.world.CityArmy.distribute(1,500);
+            jdbc.update("UPDATE army SET state=?::jsonb WHERE id=?::uuid",mapper.writeValueAsString(army),army.id);
+            long order=jdbc.queryForObject("INSERT INTO alliance_order(alliance_id,kind,city_id,arrive_at,priority,status,reason,created_at,next_review_at,expires_at) VALUES (?,'ATTACK',?, ?,3,'ACTIVE','test',?,?,?) RETURNING id",Long.class,group,target,Timestamp.from(clock.instant().plusSeconds(600)),Timestamp.from(clock.instant()),Timestamp.from(clock.instant()),Timestamp.from(clock.instant().plusSeconds(900)));
+            jdbc.update("INSERT INTO alliance_assignment(order_id,user_id,army_id,route) VALUES (?,?,?::uuid,'[]'::jsonb)",order,bot,army.id);
+            assertThat(preview(bot).path("actions").findValuesAsText("kind")).doesNotContain("ATTACK","MARCH");
+            jdbc.update("DELETE FROM alliance_order WHERE id=?",order);
+            jdbc.update("UPDATE city SET country_id=? WHERE id=?",country,target);
+            guard.countryId="hostile";guard.destinationCityId=target;guard.departsAt=clock.instant();guard.arrivesAt=clock.instant().plusSeconds(600);
+            // An incoming public movement is enough to motivate defence; no enemy economy is read.
+            long enemy=player("incoming").get("/api/me").body().at("/player/id").asLong();
+            guard.id=java.util.UUID.randomUUID().toString();guard.ownerId=""+enemy;guard.leaderId="incoming";
+            jdbc.update("INSERT INTO army(id,user_id,leader_id,city_id,state) VALUES (?::uuid,?,?,?,?::jsonb)",guard.id,enemy,guard.leaderId,home,mapper.writeValueAsString(guard));
+            assertThat(preview(bot).path("actions").findValuesAsText("kind")).contains("MARCH");
+            clock.advance(Duration.ofSeconds(1));
+            jdbc.update("UPDATE ai_bot SET next_decision_at=? WHERE user_id=?",Timestamp.from(clock.instant()),bot);
+            pilot.runDue(true);
+            assertThat(armies.projectedOwn(bot).stream().filter(a->a.id.equals(army.id)).findFirst().orElseThrow().destinationCityId).isEqualTo(target);
+        } finally {
+            jdbc.update("DELETE FROM army WHERE state->>'leaderId'='incoming'");
+            jdbc.update("DELETE FROM alliance WHERE id=?",group);
+            jdbc.update("DELETE FROM city_garrison WHERE city_id=?",target);
+            jdbc.update("UPDATE city SET country_id=? WHERE id=?",oldCountry,target);
+        }
+    }
+
+    private JsonNode preview(long bot) throws Exception {
+        clock.advance(Duration.ofSeconds(1));
+        jdbc.update("UPDATE ai_bot SET next_decision_at=? WHERE user_id=?",Timestamp.from(clock.instant()),bot);
+        pilot.runDue(false);
+        return mapper.readTree(jdbc.queryForObject("SELECT plan::text FROM ai_decision WHERE bot_user_id=? ORDER BY id DESC LIMIT 1",String.class,bot));
+    }
+
+    @Test
+    void donationsPreferOwnLandsAndAllianceRequestsButPreserveMoneyAndAvoidBattles() throws Exception {
+        pilot.initializePopulation(1);
+        long bot=jdbc.queryForObject("SELECT user_id FROM ai_bot WHERE ordinal=1",Long.class);
+        jdbc.update("UPDATE ai_bot SET personality='BALANCED' WHERE user_id=?",bot);
+        var me=economy.project(bot);String home=me.lands().getFirst().cityId(),country=me.player().countryId();
+        var state=states.load(bot);state.money=100000;states.save(bot,state);
+        var plan=preview(bot);
+        var donation=java.util.stream.StreamSupport.stream(plan.get("actions").spliterator(),false).filter(a->a.get("kind").asText().equals("DONATE")).findFirst().orElseThrow();
+        assertThat(donation.at("/arguments/cityId").asText()).isEqualTo(home);
+        String target=world.world().cities().stream().filter(c->country.equals(c.countryId())&&!c.id().equals(home)&&!c.battleActive()).findFirst().orElseThrow().id();
+        long group=jdbc.queryForObject("INSERT INTO alliance(name,country_id,leader_id) VALUES ('Donation test',?,?) RETURNING id",Long.class,country,bot);
+        jdbc.update("INSERT INTO alliance_member(user_id,alliance_id) VALUES (?,?)",bot,group);
+        try {
+            alliances.issue(bot,group,new com.fourbanners.server.alliance.AllianceService.Request("DONATE",target,clock.instant().plusSeconds(600),5,clock.instant().plusSeconds(3600)));
+            plan=preview(bot);
+            donation=java.util.stream.StreamSupport.stream(plan.get("actions").spliterator(),false).filter(a->a.get("kind").asText().equals("DONATE")).findFirst().orElseThrow();
+            assertThat(donation.at("/arguments/cityId").asText()).isEqualTo(target);
+            long amount=donation.at("/arguments/amount").asLong();assertThat(amount).isBetween(1L,10000L);
+            clock.advance(Duration.ofSeconds(1));jdbc.update("UPDATE ai_bot SET next_decision_at=? WHERE user_id=?",Timestamp.from(clock.instant()),bot);
+            pilot.runDue(true);
+            assertThat(jdbc.queryForObject("SELECT defense_donations FROM city WHERE id=?",Long.class,target)).isEqualTo(amount);
+            assertThat(states.load(bot).money).isGreaterThanOrEqualTo(10000);
+            jdbc.update("INSERT INTO battle(city_id,status) VALUES (?,'RUNNING')",target);
+            plan=preview(bot);
+            assertThat(java.util.stream.StreamSupport.stream(plan.get("actions").spliterator(),false).filter(a->a.get("kind").asText().equals("DONATE")).map(a->a.at("/arguments/cityId").asText())).doesNotContain(target);
+            state=states.load(bot);state.money=500;states.save(bot,state);
+            assertThat(preview(bot).get("actions").findValuesAsText("kind")).doesNotContain("DONATE");
+        } finally {
+            jdbc.update("DELETE FROM battle WHERE city_id=? AND checkpoint IS NULL",target);
+            jdbc.update("UPDATE city SET defense_donations=0 WHERE id=?",target);
+            jdbc.update("DELETE FROM alliance WHERE id=?",group);
+        }
+    }
+
+    @Test
+    void expandsBeyondThreeLandsIntoTheHighestYieldFriendlyCity() throws Exception {
+        pilot.initializePopulation(1);
+        long bot=jdbc.queryForObject("SELECT user_id FROM ai_bot WHERE ordinal=1",Long.class);
+        var state=states.load(bot);state.money=100000;states.save(bot,state);
+        var me=economy.project(bot);
+        var country=me.player().countryId();
+        for(var city:world.world().cities().stream().filter(c->country.equals(c.countryId())&&!c.id().equals(me.lands().getFirst().cityId())).limit(2).toList())
+            economy.establishLand(bot,city.id());
+        var candidates=world.world().cities().stream().filter(c->c.countryId()==null).limit(2).toList();
+        try {
+            jdbc.update("UPDATE city SET country_id=?,multiplier=1.5 WHERE id=?",country,candidates.get(0).id());
+            jdbc.update("UPDATE city SET country_id=?,multiplier=3 WHERE id=?",country,candidates.get(1).id());
+            var plan=preview(bot);
+            var expansion=java.util.stream.StreamSupport.stream(plan.path("actions").spliterator(),false)
+                    .filter(a->a.path("kind").asText().equals("ESTABLISH_LAND")).findFirst().orElseThrow();
+            assertThat(expansion.at("/arguments/cityId").asText()).isEqualTo(candidates.get(1).id());
+            clock.advance(Duration.ofSeconds(1));
+            jdbc.update("UPDATE ai_bot SET next_decision_at=? WHERE user_id=?",Timestamp.from(clock.instant()),bot);
+            pilot.runDue(true);
+            assertThat(economy.project(bot).lands()).hasSize(4).anySatisfy(l->assertThat(l.cityId()).isEqualTo(candidates.get(1).id()));
+            state=states.load(bot);state.money=0;states.save(bot,state);
+            assertThat(preview(bot).path("actions").findValuesAsText("kind")).doesNotContain("ESTABLISH_LAND");
+        } finally {
+            for(var city:candidates)jdbc.update("UPDATE city SET country_id=null,multiplier=? WHERE id=?",city.multiplier(),city.id());
+        }
     }
 
     @Test
@@ -51,6 +175,8 @@ class AiMultiActionTest extends IntegrationTestBase {
         var landIds=economy.project(bot).lands().stream().map(l->l.id()).toList();
         assertThat(landIds).hasSize(3);
         for(int round=0;round<4;round++) {
+            var currentLands=economy.project(bot).lands();
+            final String expected=currentLands.get(round%currentLands.size()).id();
             clock.advance(Duration.ofMinutes(30));
             jdbc.update("UPDATE ai_bot SET next_decision_at=? WHERE user_id=?",Timestamp.from(clock.instant()),bot);
             // Preview must leave the persisted development focus unchanged.
@@ -59,7 +185,6 @@ class AiMultiActionTest extends IntegrationTestBase {
             jdbc.update("UPDATE ai_bot SET next_decision_at=? WHERE user_id=?",Timestamp.from(clock.instant()),bot);
             assertThat(pilot.runDue(true).decided()).isEqualTo(1);
             var plan=mapper.readTree(jdbc.queryForObject("SELECT plan::text FROM ai_decision WHERE bot_user_id=? AND status<>'DRY_RUN' ORDER BY id DESC LIMIT 1",String.class,bot));
-            final String expected=landIds.get(round%3);
             var builds=new ArrayList<String>();
             for(var action:plan.get("actions")) if(action.get("kind").asText().equals("BUILD")) builds.add(action.at("/arguments/landId").asText());
             assertThat(builds).as("Round %s: %s",round,plan).isNotEmpty().containsOnly(expected);
@@ -94,6 +219,31 @@ class AiMultiActionTest extends IntegrationTestBase {
     }
 
     @Test
+    void resuppliesExistingArmiesFromLocalFoodWithoutChangingTheirSoldiers() throws Exception {
+        pilot.initializePopulation(1);
+        long bot=jdbc.queryForObject("SELECT user_id FROM ai_bot WHERE ordinal=1",Long.class);
+        var state=states.load(bot);
+        var land=state.lands.getFirst();
+        economy.recruit(bot,land.cityId);
+        state=states.load(bot);land=state.lands.getFirst();
+        state.money=0;land.food=1000;land.wood=land.iron=0;
+        land.buildings.clear();
+        state.leaders.getFirst().leadership=50;
+        land.soldiers.add(new com.fourbanners.server.economy.PlayerState.SoldierStack("INFANTRY",1,500));
+        states.save(bot,state);
+        var army=armies.form(bot,new com.fourbanners.server.world.CityArmyService.Formation(land.id,state.leaders.getFirst().id,"INFANTRY",
+                com.fourbanners.server.world.CityArmy.distribute(1,500),20L,10,10)).getFirst();
+        assertThat(preview(bot).path("actions").findValuesAsText("kind")).contains("RESUPPLY").doesNotContain("ATTACK","MARCH");
+        assertThat(armies.projectedOwn(bot).getFirst().food).isEqualTo(20);
+        clock.advance(Duration.ofSeconds(1));
+        jdbc.update("UPDATE ai_bot SET next_decision_at=? WHERE user_id=?",Timestamp.from(clock.instant()),bot);
+        pilot.runDue(true);
+        assertThat(armies.projectedOwn(bot).getFirst().food).isEqualTo(75);
+        assertThat(armies.projectedOwn(bot).getFirst().slots).isEqualTo(army.slots);
+        assertThat(states.load(bot).lands.getFirst().food).isEqualTo(925);
+    }
+
+    @Test
     void formationUsesActualReserveAndDryRunDoesNotSettleMarches() throws Exception {
         pilot.initializeExactlyTen();
         long bot = jdbc.queryForObject("SELECT user_id FROM ai_bot WHERE ordinal=1", Long.class);
@@ -101,7 +251,7 @@ class AiMultiActionTest extends IntegrationTestBase {
         economy.recruit(bot, me.lands().getFirst().cityId());
         var state = states.load(bot);
         state.money = 0;
-        var land = state.lands.getFirst(); land.wood = 0; land.iron = 0; land.food = 27;
+        var land = state.lands.getFirst(); land.wood = 0; land.iron = 0; land.food = 81;
         state.leaders.getFirst().leadership = 50;
         land.buildings.add(new com.fourbanners.server.economy.PlayerState.Building(19, "WAREHOUSE", 1));
         land.soldiers.add(new com.fourbanners.server.economy.PlayerState.SoldierStack("CAVALRY", 2, 537));
@@ -116,7 +266,7 @@ class AiMultiActionTest extends IntegrationTestBase {
         assertThat(army.type).isEqualTo("CAVALRY");
         assertThat(army.slots).extracting(com.fourbanners.server.world.CityArmy.Slot::count).containsExactly(108L,108L,107L,107L,107L);
         assertThat(army.slots).allSatisfy(slot -> assertThat(slot.tier()).isEqualTo(2));
-        assertThat(army.food).isEqualTo(27); // ceil(537 soldiers × 5 rounds × 0.01 food)
+        assertThat(army.food).isEqualTo(81); // ceil(537 soldiers × 15 rounds × 0.01 food)
         assertThat(economy.project(bot).lands().getFirst().soldiers()).isEmpty();
 
         army.destinationCityId = world.world().cities().stream().filter(c -> !c.id().equals(army.cityId)).findFirst().orElseThrow().id();
@@ -145,6 +295,7 @@ class AiMultiActionTest extends IntegrationTestBase {
                 a.id=java.util.UUID.randomUUID().toString(); a.leaderId="test-leader-"+i;
                 a.ownerId=""+bot; a.cityId=home; a.countryId=me.player().countryId(); a.type="INFANTRY";
                 a.slots=com.fourbanners.server.world.CityArmy.distribute(1,101);
+                a.food=16;
                 jdbc.update("INSERT INTO army(id,user_id,leader_id,city_id,state) VALUES (?::uuid,?,?,?,?::jsonb)",
                         a.id,bot,a.leaderId,home,mapper.writeValueAsString(a));
             }

@@ -20,6 +20,49 @@ import com.fourbanners.server.support.IntegrationTestBase;
 class WorldApiTest extends IntegrationTestBase {
 
     @Test
+    void playerLevelsAndWorldRankingsUseAuthoritativeKills() {
+        var a=player("rankA"); var b=player("rankB");
+        var me=a.get("/api/me").body();
+        long aId=me.at("/player/id").asLong(), bId=b.get("/api/me").body().at("/player/id").asLong();
+        String country=me.at("/player/countryId").asText();
+        jdbc.update("UPDATE player_state SET country_id=?,state=state || '{\"kills\":7500,\"level\":1}'::jsonb WHERE user_id=?",country,aId);
+        jdbc.update("UPDATE player_state SET country_id=?,state=state || '{\"kills\":2499,\"level\":99}'::jsonb WHERE user_id=?",country,bId);
+        long group=a.post("/api/alliances",Map.of("name","Rank test")).body().path("id").asLong();
+        try {
+            jdbc.update("UPDATE alliance SET kills=1234 WHERE id=?",group);
+            var summaries=a.get("/api/players").body();
+            String username=me.at("/player/username").asText();
+            assertThat(summaries.findValues("username")).contains(com.fasterxml.jackson.databind.node.TextNode.valueOf(username));
+            for(var p:summaries) {
+                if(p.path("username").asText().equals(username)) assertThat(p.path("level").asInt()).isEqualTo(3);
+                if(p.path("kills").asLong()==2499) assertThat(p.path("level").asInt()).isEqualTo(1);
+            }
+            var response=a.get("/api/rankings");
+            assertThat(response.status()).isEqualTo(200);
+            for(String kind:List.of("players","alliances","countries")) {
+                long previous=Long.MAX_VALUE;
+                for(var row:response.body().path(kind)) {
+                    assertThat(row.path("kills").asLong()).isLessThanOrEqualTo(previous);
+                    previous=row.path("kills").asLong();
+                }
+            }
+            var ranks=response.body();
+            assertThat(ranks.path("countries").size()).isEqualTo(4);
+            for(var row:ranks.path("countries")) if(row.path("id").asText().equals(country)) {
+                long total=jdbc.queryForObject("SELECT sum(coalesce((state->>'kills')::bigint,0)) FROM player_state WHERE country_id=?",Long.class,country);
+                assertThat(row.path("kills").asLong()).isEqualTo(total).isGreaterThanOrEqualTo(9999);
+            }
+            assertThat(ranks.path("alliances").findValues("kills").stream().map(JsonNode::asLong).toList()).contains(1234L);
+            var detail=a.get("/api/alliances/"+group);
+            assertThat(detail.status()).isEqualTo(200);
+            assertThat(detail.body().at("/members/0/kills").asLong()).isEqualTo(7500);
+        } finally {
+            jdbc.update("DELETE FROM alliance WHERE id=?",group);
+            jdbc.update("UPDATE player_state SET state=state || '{\"kills\":0}'::jsonb WHERE user_id IN (?,?)",aId,bId);
+        }
+    }
+
+    @Test
     void expansionPreservesExistingCitiesAndRoadsAcrossSeeds() {
         for (long seed : new long[] {0, 1, 42, 123456, -17, Long.MAX_VALUE}) {
             var original = com.fourbanners.server.world.WorldGenerator.generate(seed);

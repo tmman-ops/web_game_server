@@ -12,8 +12,9 @@ public final class BattleEngine {
 
     public static class Settings {
         public String defenderCountryId;
+        public int cityDefenseLevel;
         public double[] tierAttack = {4, 6, 9, 13};
-        public double[] tierHp = {20, 28, 38, 50};
+        public double[] tierHp = {40, 56, 76, 100};
         public double foodPerSoldier = .01, counterBonus = .5, attackBaseline = 50;
         public int maxRounds = 100;
         public Map<String, Integer> movement = Map.of("INFANTRY", 3, "CAVALRY", 6, "ARCHER", 3);
@@ -23,6 +24,8 @@ public final class BattleEngine {
     public record Cell(int x, int y) { }
     public record Frame(Map<String, Object> event, List<CityArmy> armies) { }
     public record Step(State state, List<Frame> frames) { }
+    public record CountryRound(String countryId, long committed, long survivors, long roundLosses, long roundKills) { }
+    public record RoundResult(int round, List<CountryRound> countries) { }
     public static class State {
         public Settings settings;
         public int round;
@@ -31,6 +34,8 @@ public final class BattleEngine {
         public Outcome outcome;
         public List<Map<String, Object>> log = new ArrayList<>();
         public long nextSeq = 1;
+        public List<CityArmy> roundStart = new ArrayList<>();
+        public List<RoundResult> completedRounds = new ArrayList<>();
     }
 
     public static State create(List<CityArmy> armies, Settings settings) {
@@ -50,6 +55,7 @@ public final class BattleEngine {
                 || s.round < 0 || s.round > 100) invalid();
         Settings c = s.settings;
         if (c.defenderCountryId == null || c.defenderCountryId.isBlank() || c.maxRounds < 1 || c.maxRounds > 100
+                || c.cityDefenseLevel < 0 || c.cityDefenseLevel > 3
                 || !bounded(c.attackBaseline, .01, 10000) || !bounded(c.counterBonus, 0, 10)
                 || !bounded(c.foodPerSoldier, 0, 1000) || c.tierAttack == null || c.tierHp == null
                 || c.tierAttack.length != 4 || c.tierHp.length != 4 || c.movement == null || c.range == null) invalid();
@@ -100,6 +106,7 @@ public final class BattleEngine {
                 s.armies.add(a); admitted.add(a.id); it.remove();
             }
             if (!admitted.isEmpty()) emit(s, frames, "REINFORCEMENTS", "armyIds", admitted);
+            s.roundStart = new ArrayList<>(s.armies.stream().map(a -> copy(a, CityArmy.class)).toList());
             if (finishElimination(s, frames)) return new Step(s, frames);
             s.turnQueue = new ArrayList<>(s.armies.stream().sorted(Comparator.comparingInt((CityArmy a) -> -a.speed)
                     .thenComparing(a -> a.id)).map(a -> a.id).toList());
@@ -113,6 +120,18 @@ public final class BattleEngine {
         s.turnQueue.removeIf(id -> s.armies.stream().noneMatch(a -> a.id.equals(id)));
         if (s.outcome == null && s.turnQueue.isEmpty() && s.round >= s.settings.maxRounds)
             finish(s, frames, "DEFENDER", "ROUND_LIMIT");
+        if (s.outcome != null || s.turnQueue.isEmpty()) {
+            var rows = new ArrayList<CountryRound>();
+            for (String country : s.roundStart.stream().map(a -> a.countryId).distinct().toList()) {
+                long start = s.roundStart.stream().filter(a -> a.countryId.equals(country)).mapToLong(BattleEngine::total).sum();
+                long survivors = s.armies.stream().filter(a -> a.countryId.equals(country)).mapToLong(BattleEngine::total).sum();
+                // Battles have two sides and no friendly fire. This also works when the simulator omits its log.
+                long kills = s.roundStart.stream().filter(a -> !a.countryId.equals(country)).mapToLong(BattleEngine::total).sum()
+                        - s.armies.stream().filter(a -> !a.countryId.equals(country)).mapToLong(BattleEngine::total).sum();
+                rows.add(new CountryRound(country, start, survivors, start-survivors, kills));
+            }
+            if (!rows.isEmpty()) s.completedRounds.add(new RoundResult(s.round, rows));
+        }
         return new Step(s, frames);
     }
 
@@ -145,6 +164,9 @@ public final class BattleEngine {
             boolean counter = Map.of("INFANTRY", "ARCHER", "ARCHER", "CAVALRY", "CAVALRY", "INFANTRY").get(a.type).equals(enemy.type);
             double damage = slot.count() * s.settings.tierAttack[slot.tier() - 1] * a.attack / s.settings.attackBaseline
                     * (counter ? 1 + s.settings.counterBonus : 1);
+            int level=s.settings.cityDefenseLevel;
+            if(a.countryId.equals(s.settings.defenderCountryId))damage*=1+level*.05;
+            if(enemy.countryId.equals(s.settings.defenderCountryId))damage/=1+(level==3?.20:level*.05);
             long kills = Math.min(front.count(), (long) Math.floor(damage / s.settings.tierHp[front.tier() - 1] + 1e-9));
             enemy.slots.set(targetSlot, new CityArmy.Slot(front.tier(), front.count() - kills));
             emit(s, frames, "ATTACK", "armyId", a.id, "troopType", a.type, "slotIndex", i, "tier", slot.tier(),

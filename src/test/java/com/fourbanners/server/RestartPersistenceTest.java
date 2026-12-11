@@ -243,6 +243,57 @@ class RestartPersistenceTest {
     }
 
     @Test
+    void historicalNamesPreserveLeaderStatsAndRunningBattleFrames() throws Exception {
+        Flyway.configure().dataSource(TestDb.URL, TestDb.USERNAME, TestDb.PASSWORD)
+                .schemas(schema).defaultSchema(schema).target("25").load().migrate();
+        execute("INSERT INTO country VALUES ('azure','Azure','青龍','#00f',0)");
+        execute("INSERT INTO city(id,name,name_zh,x,y,country_id,multiplier,initial,neutral_soldiers,sort_order) VALUES ('home','Home','家',100,100,'azure',1,true,0,0)");
+        execute("INSERT INTO game_user(username,password_hash) VALUES ('names','x')");
+        execute("""
+                INSERT INTO player_state(user_id,country_id,home_city_id,state)
+                SELECT id,'azure','home','{"money":123,"leaders":[
+                  {"id":"a","rarity":"A","name":"Old A","nameZh":"舊甲","attack":87,"level":4},
+                  {"id":"b","rarity":"B","name":"Old B","nameZh":"舊乙","attack":63,"level":2},
+                  {"id":"c","rarity":"C","name":"Old C","nameZh":"舊丙"},
+                  {"id":"s","rarity":"S","name":"Old S","nameZh":"舊特"}]}'::jsonb FROM game_user
+                """);
+        execute("""
+                INSERT INTO army(id,user_id,leader_id,city_id,state)
+                SELECT '00000000-0000-0000-0000-000000000001',id,'a','home',
+                  jsonb_build_object('ownerId',id::text,'leaderId','a','name','Old A','food',75,'slots','[{"tier":2,"count":123}]'::jsonb) FROM game_user
+                """);
+        execute("INSERT INTO battle(city_id,status,checkpoint) SELECT 'home','RUNNING',jsonb_build_object('round',7,'visible',jsonb_build_array(state),'state',jsonb_build_object('armies',jsonb_build_array(state))) FROM army");
+        String before=query("SELECT state::text FROM player_state");
+        var flyway=Flyway.configure().dataSource(TestDb.URL, TestDb.USERNAME, TestDb.PASSWORD)
+                .schemas(schema).defaultSchema(schema).load();
+        flyway.migrate();
+        var old=MAPPER.readTree(before);
+        var player=MAPPER.readTree(query("SELECT state::text FROM player_state"));
+        var pool=com.fourbanners.server.economy.HistoricalLeaderNames.NAMES.stream().map(com.fourbanners.server.economy.HistoricalLeaderNames.Name::chinese).toList();
+        for(int i:new int[]{0,1,3}) {
+            assertThat(pool).contains(player.at("/leaders/"+i+"/nameZh").asText());
+            var expected=(ObjectNode)old.at("/leaders/"+i).deepCopy();
+            expected.set("name",player.at("/leaders/"+i+"/name"));
+            expected.set("nameZh",player.at("/leaders/"+i+"/nameZh"));
+            assertThat(player.at("/leaders/"+i)).isEqualTo(expected);
+        }
+        assertThat(player.at("/leaders/2")).isEqualTo(old.at("/leaders/2"));
+        assertThat(player.get("money")).isEqualTo(old.get("money"));
+        var army=MAPPER.readTree(query("SELECT state::text FROM army"));
+        assertThat(army.get("name")).isEqualTo(player.at("/leaders/0/name"));
+        assertThat(army.get("leaderRarity").asText()).isEqualTo("A");
+        assertThat(army.at("/slots/0/count").asInt()).isEqualTo(123);
+        assertThat(army.get("food").asInt()).isEqualTo(75);
+        var checkpoint=MAPPER.readTree(query("SELECT checkpoint::text FROM battle"));
+        assertThat(checkpoint.get("round").asInt()).isEqualTo(7);
+        assertThat(checkpoint.at("/visible/0")).isEqualTo(army);
+        assertThat(checkpoint.at("/state/armies/0")).isEqualTo(army);
+        String after=query("SELECT state::text FROM player_state");
+        flyway.migrate();
+        assertThat(query("SELECT state::text FROM player_state")).isEqualTo(after);
+    }
+
+    @Test
     void neutralRebalancePreservesOwnedCitiesAndActiveBattles() throws Exception {
         Flyway.configure().dataSource(TestDb.URL, TestDb.USERNAME, TestDb.PASSWORD)
                 .schemas(schema).defaultSchema(schema).target("12").load().migrate();

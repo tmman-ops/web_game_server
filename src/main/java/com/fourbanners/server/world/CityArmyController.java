@@ -12,7 +12,19 @@ import com.fourbanners.server.auth.GamePrincipal;
 public class CityArmyController {
     private final CityArmyService armies;
     private final BattleService battles;
-    public CityArmyController(CityArmyService armies, BattleService battles) { this.armies = armies; this.battles = battles; }
+    private final CityDefenseService defenses;
+    public CityArmyController(CityArmyService armies, BattleService battles, CityDefenseService defenses) { this.armies = armies; this.battles = battles; this.defenses=defenses; }
+    public record Donation(java.math.BigDecimal amount) { }
+    @GetMapping("/api/cities/{cityId}/defense")
+    CityDefenseService.Status defense(@PathVariable String cityId) { return defenses.status(cityId); }
+    @PostMapping("/api/cities/{cityId}/donations")
+    CityDefenseService.Status donate(@AuthenticationPrincipal GamePrincipal p,@PathVariable String cityId,@RequestBody Donation body) {
+        if(body.amount()==null)throw com.fourbanners.server.api.ApiException.badRequest("INVALID_DONATION","Enter a whole donation amount.");
+        long amount;
+        try {amount=body.amount().longValueExact();}
+        catch(ArithmeticException e){throw com.fourbanners.server.api.ApiException.badRequest("INVALID_DONATION","Enter a whole donation amount.");}
+        return defenses.donate(p.userId(),cityId,amount);
+    }
     public record Position(Integer x, Integer y) { }
     public record Destination(String cityId) { }
     public record Disband(String landId) { }
@@ -61,5 +73,12 @@ public class CityArmyController {
     @PostMapping("/api/armies/{id}/disband")
     List<CityArmy> disband(@AuthenticationPrincipal GamePrincipal p, @PathVariable String id, @RequestBody Disband body) {
         return armies.disband(p.userId(), id, body.landId());
+    }
+
+    public record FoodTransfer(String targetId,Double amount) { }
+    @PostMapping("/api/armies/{id}/transfer-food")
+    List<CityArmy> transferFood(@AuthenticationPrincipal GamePrincipal p,@PathVariable String id,@RequestBody FoodTransfer body) {
+        if(body.targetId()==null||body.amount()==null)throw com.fourbanners.server.api.ApiException.badRequest("INVALID_TRANSFER","Choose an army and food amount.");
+        return armies.transferFood(p.userId(),id,body.targetId(),body.amount());
     }
 }

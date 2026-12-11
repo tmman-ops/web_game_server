@@ -40,9 +40,11 @@ public class CityArmyService {
     private final BalanceService balances;
     private final PlayerStateStore players;
     private final Clock clock;
+    private final CityDefenseService defenses;
 
     public CityArmyService(JdbcTemplate jdbc, ObjectMapper mapper, WorldService world, BalanceService balances,
-                           PlayerStateStore players, Clock clock) {
+                           PlayerStateStore players, Clock clock, CityDefenseService defenses) {
+        this.defenses = defenses;
         this.jdbc = jdbc;
         this.mapper = mapper;
         this.world = world;
@@ -78,6 +80,7 @@ public class CityArmyService {
                 armies.addAll(mapper.readValue(json, new TypeReference<List<CityArmy>>() { }));
             } catch (JsonProcessingException e) { throw new IllegalStateException(e); }
         }
+        if (city.countryId() != null) armies.addAll(defenses.garrison(cityId));
         Instant now = clock.instant();
         for (CityArmy a : jdbc.query("SELECT state::text FROM army WHERE city_id = ? OR state->>'destinationCityId' = ? ORDER BY id",
                 (rs, i) -> read(rs.getString(1)), cityId, cityId)) {
@@ -115,7 +118,7 @@ public class CityArmyService {
             if(saved.isEmpty())result.addAll(generate(city));
             else try {result.addAll(mapper.readValue(saved.getFirst(),new TypeReference<List<CityArmy>>(){}));}
             catch(JsonProcessingException e){throw new IllegalStateException(e);}
-        }
+        } else result.addAll(defenses.projectedGarrison(cityId));
         return result;
     }
 
@@ -192,6 +195,8 @@ public class CityArmyService {
         CityArmy a = new CityArmy();
         a.id = UUID.randomUUID().toString();
         a.ownerId = Long.toString(userId); a.leaderId = leader.id; a.name = leader.name;
+        a.nameZh = leader.nameZh;
+        a.leaderRarity = leader.rarity;
         a.countryId = p.countryId(); a.color = color(p.countryId()); a.cityId = land.cityId;
         a.type = f.type(); a.x = f.x(); a.y = f.y(); a.food = f.food(); a.slots = slots;
         a.attack = leader.attack; a.speed = leader.speed; a.leadership = leader.leadership;
@@ -245,28 +250,55 @@ public class CityArmyService {
             throw ApiException.badRequest("INVALID_ARMIES","Choose 1 to 100 distinct armies.");
         requireCity(request.cityId());
         var selected=new ArrayList<CityArmy>();
-        int longest=0;
+        var routes=new java.util.HashMap<String,List<String>>();
+        long longest=0;
+        var map=world.world();
         var times=balances.current().rules().travelSecondsPerRoute();
         for (String id:request.armyIds()) {
             CityArmy a=lockArmy(userId,id); idle(a); friendly(a.countryId,a.cityId);
             requireAdmission(request.cityId(),a.countryId);
-            if (world.world().routes().stream().noneMatch(r -> (r.from().equals(a.cityId)&&r.to().equals(request.cityId()))
-                    || (r.to().equals(a.cityId)&&r.from().equals(request.cityId()))))
-                throw ApiException.badRequest("NO_ROUTE","Every army must be in a city connected to the target.");
-            selected.add(a); longest=Math.max(longest,times.get(a.type));
+            var route=marchRoute(map,a.cityId,request.cityId(),a.countryId);
+            if(route.size()<2) throw ApiException.badRequest("NO_ROUTE","No route through peaceful friendly cities to the destination.");
+            routes.put(a.id,route);
+            selected.add(a); longest=Math.max(longest,(long)(route.size()-1)*times.get(a.type));
         }
         Instant arrival=clock.instant().plusSeconds(longest);
         var departures=new ArrayList<Departure>();
         for (CityArmy a:selected) {
-            Instant departure=arrival.minusSeconds(times.get(a.type));
+            var route=routes.get(a.id);
+            Instant departure=arrival.minusSeconds((long)(route.size()-1)*times.get(a.type));
             departures.add(new Departure(a.id,departure,arrival));
             if (execute) {
-                Gate gate=gates(requireCity(request.cityId())).stream().filter(g->g.id().equals(a.cityId)).findFirst().orElseThrow();
+                Gate gate=gates(requireCity(route.get(1))).stream().filter(g->g.id().equals(a.cityId)).findFirst().orElseThrow();
                 a.destinationCityId=request.cityId();a.targetX=gate.x();a.targetY=gate.y();
-                a.departsAt=departure;a.arrivesAt=arrival;saveArmy(a);
+                a.departsAt=departure;a.arrivesAt=arrival;
+                if(route.size()>2) {
+                    a.marchRoute=new ArrayList<>(route.subList(1,route.size()));
+                    a.marchSecondsPerHop=times.get(a.type);a.nextHopAt=departure.plusSeconds(a.marchSecondsPerHop);
+                }
+                saveArmy(a);
             }
         }
         return new AttackPlan(departures,arrival);
+    }
+
+    private List<String> marchRoute(WorldService.WorldDto map,String from,String to,String country) {
+        var allowed=new HashSet<String>();
+        map.cities().stream().filter(c->country.equals(c.countryId())&&!c.battleActive()).forEach(c->allowed.add(c.id()));
+        var previous=new java.util.HashMap<String,String>();
+        var queue=new java.util.ArrayDeque<String>();queue.add(from);previous.put(from,null);
+        while(!queue.isEmpty()) {
+            String current=queue.remove();if(current.equals(to))break;
+            for(var r:map.routes()) {
+                String next=r.from().equals(current)?r.to():r.to().equals(current)?r.from():null;
+                if(next!=null&&!previous.containsKey(next)&&(next.equals(to)||allowed.contains(next))) {
+                    previous.put(next,current);queue.add(next);
+                }
+            }
+        }
+        if(!previous.containsKey(to))return List.of();
+        var route=new ArrayList<String>();for(String c=to;c!=null;c=previous.get(c))route.add(c);
+        java.util.Collections.reverse(route);return route;
     }
 
     /** Allow a march to a non-friendly city. Battle resolution is not simulated here. */
@@ -287,6 +319,26 @@ public class CityArmyService {
         });
     }
     public record Supplies(String landId, List<CityArmy.Slot> slots, Double food) { }
+
+    @Transactional
+    public List<CityArmy> transferFood(long userId,String sourceId,String targetId,double amount) {
+        if(sourceId.equals(targetId)||!Double.isFinite(amount)||amount<=0||amount>1_000_000_000)
+            throw ApiException.badRequest("INVALID_TRANSFER","Choose two different armies and a positive food amount.");
+        balances.current();
+        lockCommands();
+        var player=requirePlayer(userId);
+        var source=lockArmy(userId,sourceId);
+        var target=lockArmy(userId,targetId);
+        idle(source);idle(target);
+        friendly(player.countryId(),source.cityId);
+        if(!source.cityId.equals(target.cityId))throw ApiException.conflict("WRONG_CITY","Both armies must be in the same friendly city.");
+        if(source.food<amount||target.food+amount>1_000_000_000)
+            throw ApiException.conflict("INSUFFICIENT_FOOD","Check available food and the receiving army's capacity.");
+        source.food-=amount;target.food+=amount;
+        source.foodDepleted=source.food<=0;target.foodDepleted=target.food<=0;
+        saveArmy(source);saveArmy(target);
+        return own(userId);
+    }
 
     /** Exchange only this owner's local reserves with a stationary, non-combat army. */
     @Transactional
@@ -413,6 +465,26 @@ public class CityArmyService {
 
     private void arrive(CityArmy a, Instant now) {
         if (a.arrivesAt == null) return;
+        while(a.nextHopAt!=null && !now.isBefore(a.nextHopAt)) {
+            String next=a.marchRoute.getFirst();
+            if(!admitted(next,a.countryId)) {
+                a.marchRoute.clear();a.nextHopAt=null;
+                a.destinationCityId=a.cityId;a.targetX=a.x;a.targetY=a.y;
+                a.departsAt=now;a.arrivesAt=now.plusSeconds(a.marchSecondsPerHop);saveArmy(a);return;
+            }
+            a.cityId=next;a.x=a.targetX;a.y=a.targetY;a.stationedAt=a.nextHopAt;
+            a.marchRoute.removeFirst();
+            if(a.marchRoute.isEmpty() || !a.countryId.equals(requireCity(next).countryId()) || inBattle(next)
+                    || (a.marchRoute.size()>1 && (!a.countryId.equals(requireCity(a.marchRoute.getFirst()).countryId()) || inBattle(a.marchRoute.getFirst())))) {
+                a.marchRoute.clear();a.nextHopAt=null;
+                a.arrivesAt=null;a.departsAt=null;a.destinationCityId=null;a.targetX=null;a.targetY=null;
+                saveArmy(a);return;
+            }
+            Gate gate=gates(requireCity(a.marchRoute.getFirst())).stream().filter(g->g.id().equals(a.cityId)).findFirst().orElseThrow();
+            a.targetX=gate.x();a.targetY=gate.y();a.departsAt=a.nextHopAt;
+            a.nextHopAt=a.nextHopAt.plusSeconds(a.marchSecondsPerHop);
+            saveArmy(a);
+        }
         if (!now.isBefore(a.arrivesAt)) {
             String dest = a.destinationCityId;
             if (dest != null && !admitted(dest, a.countryId)) {
@@ -438,6 +510,7 @@ public class CityArmyService {
         if(a.ownerId==null || a.leaderId==null)return;
         players.load(Long.parseLong(a.ownerId)).leaders.stream().filter(l->l.id.equals(a.leaderId)).findFirst().ifPresent(l->{
             a.attack=l.attack;a.speed=l.speed;a.leadership=l.leadership;
+            a.name=l.name;a.nameZh=l.nameZh;a.leaderRarity=l.rarity;
         });
     }
 

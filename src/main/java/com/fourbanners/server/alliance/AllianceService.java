@@ -15,7 +15,9 @@ public class AllianceService {
     public record Group(long id, String name, String countryId, long leaderId, long kills, int level, int capacity, int members, int minimumLevel, boolean inviteOnly) { }
     public record Recruitment(int minimumLevel, boolean inviteOnly) { }
     public record Invitation(long allianceId, long userId, String username) { }
-    public record Member(long userId, String username, boolean bot, int armies, long soldiers, long reserves) { }
+    public record Member(long userId, String username, boolean bot, int armies, long soldiers, long reserves, long kills) {
+        public int getLevel() { return com.fourbanners.server.economy.Progression.level(kills,com.fourbanners.server.economy.Progression.PLAYER_BASE); }
+    }
     public record Order(long id, long allianceId, String kind, String cityId, Instant arriveAt, int priority, String status, String reason, Instant expiresAt) { }
     public record Response(long userId, String username, String status, String reason, int committed, int available, double score) { }
     public record Assignment(String armyId, long userId, String status, String reason) { }
@@ -46,8 +48,16 @@ public class AllianceService {
     public List<Group> all() { return groups(""); }
     private List<Group> groups(String where,Object... arg) {
         return jdbc.query("SELECT a.*, (SELECT count(*) FROM alliance_member m WHERE m.alliance_id=a.id) AS members FROM alliance a "+where+" ORDER BY a.id",
-                (r,i)->new Group(r.getLong("id"),r.getString("name"),r.getString("country_id"),r.getLong("leader_id"),r.getLong("kills"),
-                        1+(int)Math.min(8,r.getLong("kills")/1000),30+(int)Math.min(6,r.getLong("kills")/1000)*5,r.getInt("members"),r.getInt("minimum_level"),r.getBoolean("invite_only")),arg);
+                (r,i)->{
+                    long remaining=r.getLong("kills");
+                    int level=1;
+                    while(level<28 && remaining>=2000L*level) {
+                        remaining-=2000L*level;
+                        level++;
+                    }
+                    return new Group(r.getLong("id"),r.getString("name"),r.getString("country_id"),r.getLong("leader_id"),r.getLong("kills"),
+                            level,6+2*(level-1),r.getInt("members"),r.getInt("minimum_level"),r.getBoolean("invite_only"));
+                },arg);
     }
     public Group group(long id) {
         var rows=groups("WHERE a.id=?",id);
@@ -63,11 +73,12 @@ public class AllianceService {
     private Detail detail(Group g,boolean includeOrders) {
         long id=g.id();
         var members=jdbc.query("SELECT u.id,u.username,u.is_bot,"
+                +"(SELECT coalesce((p.state->>'kills')::bigint,0) FROM player_state p WHERE p.user_id=u.id) AS kills,"
                 +"(SELECT count(*) FROM army a WHERE a.user_id=u.id) AS armies,"
                 +"(SELECT coalesce(sum((s->>'count')::bigint),0) FROM army a, jsonb_array_elements(a.state->'slots') s WHERE a.user_id=u.id) AS soldiers,"
                 +"(SELECT coalesce(sum((s->>'count')::bigint),0) FROM player_state p, jsonb_array_elements(p.state->'lands') l, jsonb_array_elements(l->'soldiers') s WHERE p.user_id=u.id) AS reserves "
                 +"FROM alliance_member m JOIN game_user u ON u.id=m.user_id WHERE m.alliance_id=? ORDER BY u.id",
-                (r,i)->new Member(r.getLong("id"),r.getString("username"),r.getBoolean("is_bot"),r.getInt("armies"),r.getLong("soldiers"),r.getLong("reserves")),id);
+                (r,i)->new Member(r.getLong("id"),r.getString("username"),r.getBoolean("is_bot"),r.getInt("armies"),r.getLong("soldiers"),r.getLong("reserves"),r.getLong("kills")),id);
         Order o=latest(id);
         // Orders/intent are shared within an alliance, not with unrelated players.
         if(!includeOrders) return new Detail(g,members,null,List.of(),List.of(),List.of());
@@ -160,7 +171,7 @@ public class AllianceService {
     }
     @Transactional public Order issue(long user,long id,Request request) {
         armies.lockCommands(); requireLeader(user,id);
-        if(request==null || !List.of("ASSEMBLE","ATTACK","DEFEND").contains(request.kind()==null?"":request.kind())
+        if(request==null || !List.of("ASSEMBLE","ATTACK","DEFEND","DONATE").contains(request.kind()==null?"":request.kind())
                 || request.priority()<1 || request.priority()>5 || request.arriveAt()==null
                 || !request.arriveAt().isAfter(clock.instant().plusSeconds(10)) || request.arriveAt().isAfter(clock.instant().plus(Duration.ofDays(1))))
             throw ApiException.badRequest("INVALID_ORDER","Choose an objective, priority 1–5, and arrival between 10 seconds and 24 hours from now.");

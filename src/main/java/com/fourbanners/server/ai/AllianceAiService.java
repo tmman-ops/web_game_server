@@ -19,6 +19,16 @@ import com.fourbanners.server.world.*;
 @Service
 public class AllianceAiService {
     public static final int MIN_SOLDIERS = 500;
+    public static final int TARGET_FOOD_ROUNDS = 15;
+    static double requiredFood(CityArmy army, int participatingArmies) {
+        return foodPerRound(army) * (participatingArmies >= 40 ? 20 : 10);
+    }
+    static double targetFood(CityArmy army, int participatingArmies) {
+        return foodPerRound(army) * (participatingArmies >= 40 ? 25 : TARGET_FOOD_ROUNDS);
+    }
+    private static double foodPerRound(CityArmy army) {
+        return army.slots.stream().mapToLong(CityArmy.Slot::count).sum() * new com.fourbanners.server.battle.BattleEngine.Settings().foodPerSoldier;
+    }
     private static final Duration DECISION_INTERVAL = Duration.ofMinutes(30);
     private static final int PLAYERS_PER_ALLIANCE = 6;
     private final JdbcTemplate jdbc;
@@ -29,8 +39,10 @@ public class AllianceAiService {
     private final ObjectMapper mapper;
     private final Clock clock;
     private final TransactionTemplate nested;
+    private final CityDefenseService defenses;
     public AllianceAiService(JdbcTemplate jdbc,AllianceService alliances,CityArmyService armies,WorldService world,
-                             BalanceService balances,ObjectMapper mapper,Clock clock,PlatformTransactionManager tm) {
+                             BalanceService balances,ObjectMapper mapper,Clock clock,PlatformTransactionManager tm,CityDefenseService defenses) {
+        this.defenses=defenses;
         this.jdbc=jdbc;this.alliances=alliances;this.armies=armies;this.world=world;this.balances=balances;this.mapper=mapper;this.clock=clock;
         nested=new TransactionTemplate(tm);nested.setPropagationBehavior(TransactionDefinition.PROPAGATION_NESTED);
     }
@@ -64,6 +76,12 @@ public class AllianceAiService {
                 if(!clock.instant().isBefore(order.expiresAt())) {
                     end(order,"EXPIRED","Arrival window ended; existing travel and combat continue.");continue;
                 }
+                // Donation requests guide each player's economy decision, never deploy armies.
+                if(order.kind().equals("DONATE")) {
+                    if(jdbc.queryForObject("SELECT defense_donations FROM city WHERE id=?",Long.class,order.cityId())>=200000)
+                        end(order,"COMPLETED","City defense fully funded.");
+                    continue;
+                }
                 Instant review=jdbc.queryForObject("SELECT next_review_at FROM alliance_order WHERE id=?",Timestamp.class,order.id()).toInstant();
                 if(!clock.instant().isBefore(review) && (!order.kind().equals("ATTACK") || clock.instant().isBefore(order.arriveAt()))) {
                     assess(group,order);
@@ -94,7 +112,8 @@ public class AllianceAiService {
         if((groups.size()<desired && founder) || (current==null && available.isEmpty())) {
             if(current!=null) alliances.leave(bot);
             int ordinal=jdbc.queryForObject("SELECT ordinal FROM ai_bot WHERE user_id=?",Integer.class,bot);
-            alliances.create(bot,"遠征軍團·"+ordinal);
+            String countryName=jdbc.queryForObject("SELECT name_zh FROM country WHERE id=?",String.class,alliances.country(bot));
+            alliances.create(bot,countryName+"·遠征軍團·"+ordinal);
             return "Founded an alliance: country growth or lack of available membership space.";
         }
         var preferred=available.stream().max(Comparator.comparingDouble(g->allianceScore(bot,personality,g))).orElse(null);
@@ -146,11 +165,19 @@ public class AllianceAiService {
         // Reinforce publicly threatened friendly cities before expanding against neutrals.
         var threatened=map.cities().stream().filter(c->g.countryId().equals(c.countryId()) && (c.battleActive()
                 || movements.stream().anyMatch(a->c.id().equals(a.destinationCityId)&&!g.countryId().equals(a.countryId))))
-                .findFirst();
-        WorldService.CityDto target=threatened.orElseGet(()->map.cities().stream().filter(c->c.countryId()==null)
+                .max(Comparator.comparingDouble(WorldService.CityDto::multiplier));
+        WorldService.CityDto target=threatened.orElseGet(()->map.cities().stream().filter(c->c.countryId()==null&&!c.battleActive())
                 .filter(c->force.stream().anyMatch(a->!path(map,a.cityId,c.id(),g.countryId()).isEmpty()))
-                .min(Comparator.comparingDouble(c->armies.visibleAt(c.id()).stream().mapToDouble(AllianceAiService::strength).sum()
-                        /Math.max(1,c.multiplier()))).orElse(null));
+                .filter(c->{
+                    var defenders=armies.visibleAt(c.id());
+                    double available=force.stream().filter(a->map.cities().stream().noneMatch(source->source.id().equals(a.cityId)&&source.battleActive())&&!path(map,a.cityId,c.id(),g.countryId()).isEmpty())
+                            .filter(a->{long count=a.slots.stream().mapToLong(CityArmy.Slot::count).sum();return count>=MIN_SOLDIERS&&a.food>=requiredFood(a,force.size()+defenders.size());})
+                            .mapToDouble(a->effective(a,defenders)).sum();
+                    return available>=defendingStrength(defenders,defenses.status(c.id()))*1.3;
+                })
+                .sorted(Comparator.comparingDouble(WorldService.CityDto::multiplier).reversed()
+                        .thenComparingDouble(c->armies.visibleAt(c.id()).stream().mapToDouble(AllianceAiService::strength).sum()))
+                .findFirst().orElse(null));
         if(target==null)return "Wait: no reachable objective.";
         int maxSeconds=force.stream().mapToInt(a->{var p=path(map,a.cityId,target.id(),g.countryId());return p.isEmpty()?0:(p.size()-1)*(travel(a)+10);}).max().orElse(0);
         alliances.issue(g.leaderId(),g.id(),new AllianceService.Request(threatened.isPresent()?"DEFEND":"ATTACK",target.id(),clock.instant().plusSeconds(Math.max(120,maxSeconds+60)),threatened.isPresent()?5:3));
@@ -161,7 +188,7 @@ public class AllianceAiService {
         jdbc.update("UPDATE alliance_assignment a SET status='FAILED',reason='Army no longer exists.' WHERE a.order_id=? AND a.status IN ('PLANNED','MOVING','ARRIVED') AND NOT EXISTS(SELECT 1 FROM army WHERE id=a.army_id)",o.id());
         var map=world.world();
         List<CityArmy> enemies=armies.visibleAt(o.cityId()).stream().filter(a->!g.countryId().equals(a.countryId)).toList();
-        double enemy=enemies.stream().mapToDouble(AllianceAiService::strength).sum();
+        double enemy=defendingStrength(enemies,defenses.status(o.cityId()));
         // Visible incoming hostile armies contribute uncertainty; counts are not inferred from private state.
         boolean incoming=armies.publicMovements().stream().anyMatch(a->o.cityId().equals(a.destinationCityId)&&!g.countryId().equals(a.countryId));
         Map<Long,List<Candidate>> chosen=new LinkedHashMap<>();Map<Long,Integer> totals=new HashMap<>();
@@ -177,7 +204,7 @@ public class AllianceAiService {
                 if(jdbc.queryForObject("SELECT count(*) FROM alliance_assignment a JOIN alliance_order o ON o.id=a.order_id WHERE a.army_id=?::uuid AND a.status IN ('PLANNED','MOVING','ARRIVED') AND o.status='ACTIVE'",Integer.class,a.id)>0)continue;
                 long count=a.slots.stream().mapToLong(CityArmy.Slot::count).sum();
                 double attackFood=count*new com.fourbanners.server.battle.BattleEngine.Settings().foodPerSoldier;
-                if(count<MIN_SOLDIERS || a.food<attackFood*3)continue;
+                if(count<MIN_SOLDIERS || a.food<requiredFood(a,enemies.size()+1))continue;
                 var route=path(map,a.cityId,o.cityId(),g.countryId());
                 if(route.isEmpty() || clock.instant().plusSeconds((long)(route.size()-1)*(travel(a)+10)).isAfter(o.kind().equals("ATTACK")?o.arriveAt():o.expiresAt()))continue;
                 double readiness=Math.min(1,a.food/(attackFood*10));
@@ -189,18 +216,21 @@ public class AllianceAiService {
             int already=jdbc.queryForObject("SELECT count(*) FROM alliance_assignment WHERE order_id=? AND user_id=? AND status IN ('PLANNED','MOVING','ARRIVED')",Integer.class,o.id(),bot);
             chosen.put(bot,eligible.stream().limit(Math.max(0,quota-already)).toList());
         }
+        int participants=enemies.size()+chosen.values().stream().mapToInt(List::size).sum()
+                +jdbc.queryForObject("SELECT count(*) FROM alliance_assignment WHERE order_id=? AND status IN ('PLANNED','MOVING','ARRIVED')",Integer.class,o.id());
+        chosen.replaceAll((bot,candidates)->candidates.stream().filter(c->c.army().food>=requiredFood(c.army(),participants)).toList());
         double contribution=chosen.values().stream().flatMap(List::stream).mapToDouble(c->effective(c.army(),enemies)).sum();
         // Count existing commitments, so a later review never treats allies already on the road as absent.
         for(long bot:bots(g.id()))for(CityArmy a:armies.projectedOwn(bot))
             if(jdbc.queryForObject("SELECT count(*) FROM alliance_assignment WHERE order_id=? AND army_id=?::uuid AND status IN ('PLANNED','MOVING','ARRIVED')",Integer.class,o.id(),a.id)>0)contribution+=effective(a,enemies);
-        boolean safe=!o.kind().equals("ATTACK") || contribution>=enemy*(world.city(o.cityId()).countryId()==null?1.15:1.6)*(incoming?1.25:1);
+        boolean safe=!o.kind().equals("ATTACK") || contribution>=enemy*(world.city(o.cityId()).countryId()==null?1.3:1.6)*(incoming?1.25:1);
         if(!safe)jdbc.update("UPDATE alliance_assignment SET status='CANCELLED',reason='Visible defenders now outweigh the coalition.' WHERE order_id=? AND status='PLANNED'",o.id());
         for(var entry:chosen.entrySet()) {
             long bot=entry.getKey();
             if(safe)for(Candidate c:entry.getValue())jdbc.update("INSERT INTO alliance_assignment(order_id,user_id,army_id,route) VALUES (?,?,?::uuid,?::jsonb) ON CONFLICT DO NOTHING",o.id(),bot,c.army().id,json(c.route()));
             int committed=jdbc.queryForObject("SELECT count(*) FROM alliance_assignment WHERE order_id=? AND user_id=? AND status IN ('PLANNED','MOVING','ARRIVED')",Integer.class,o.id(),bot);
             String status=committed==0?"DECLINED":committed<totals.get(bot)?"PARTIAL":"ACCEPTED";
-            String reason=!safe?"Visible defenders outweigh the coalition; continue training and production.":committed==0?"No idle army with 500 soldiers, three attacks of food and a reachable deadline.":status.equals("PARTIAL")?"Contribute ready armies; retain reserves or unavailable armies.":"Ready armies committed to the shared objective.";
+            String reason=!safe?"Visible defenders outweigh the coalition; continue training and production.":committed==0?"No idle army with 500 soldiers, sufficient food (10 rounds; 20 for large battles) and a reachable deadline.":status.equals("PARTIAL")?"Contribute ready armies; retain reserves or unavailable armies.":"Ready armies committed to the shared objective.";
             double score=entry.getValue().stream().mapToDouble(Candidate::score).average().orElse(0);
             jdbc.update("INSERT INTO alliance_response(order_id,user_id,status,reason,committed,available,score) VALUES (?,?,?,?,?,?,?) ON CONFLICT(order_id,user_id) DO UPDATE SET status=EXCLUDED.status,reason=EXCLUDED.reason,committed=EXCLUDED.committed,available=EXCLUDED.available,score=EXCLUDED.score",o.id(),bot,status,reason,committed,totals.get(bot),score);
         }
@@ -215,7 +245,7 @@ public class AllianceAiService {
             if(a.arrivesAt!=null)continue;
             if(a.cityId.equals(o.cityId())){assignment(id,"ARRIVED","Reached objective; combat remains server-controlled.");continue;}
             long count=a.slots.stream().mapToLong(CityArmy.Slot::count).sum();
-            if(count<MIN_SOLDIERS || a.food<count*3*new com.fourbanners.server.battle.BattleEngine.Settings().foodPerSoldier){assignment(id,"FAILED","Army no longer meets soldier or food requirements.");continue;}
+            if(count<MIN_SOLDIERS || a.food<requiredFood(a,armies.visibleAt(o.cityId()).size()+jdbc.queryForObject("SELECT count(*) FROM alliance_assignment WHERE order_id=? AND status IN ('PLANNED','MOVING','ARRIVED')",Integer.class,o.id()))){assignment(id,"FAILED","Army no longer meets soldier or food requirements.");continue;}
             if(world.city(a.cityId).battleActive()){assignment(id,"FAILED","Army entered combat; no retreat or forced movement.");continue;}
             var route=path(map,a.cityId,o.cityId(),g.countryId());
             if(route.size()<2){assignment(id,"FAILED","No route through friendly cities.");continue;}
@@ -249,11 +279,15 @@ public class AllianceAiService {
         if(!previous.containsKey(to))return List.of();
         List<String> route=new ArrayList<>();for(String p=to;p!=null;p=previous.get(p))route.add(p);Collections.reverse(route);return route;
     }
-    private static double strength(CityArmy a) {
+    static double strength(CityArmy a) {
         var combat=new com.fourbanners.server.battle.BattleEngine.Settings();
         return a.slots.stream().mapToDouble(s->s.count()*Math.sqrt(combat.tierAttack[s.tier()-1]*combat.tierHp[s.tier()-1])*Math.max(.2,a.attack/combat.attackBaseline)).sum();
     }
-    private static double effective(CityArmy a,List<CityArmy> enemies) {
+    static double defendingStrength(List<CityArmy> armies,CityDefenseService.Status defense) {
+        return armies.stream().mapToDouble(AllianceAiService::strength).sum()
+                *Math.sqrt((1+defense.attackPercent()/100.0)*(1+defense.defensePercent()/100.0));
+    }
+    static double effective(CityArmy a,List<CityArmy> enemies) {
         String dominant=enemies.stream().max(Comparator.comparingDouble(AllianceAiService::strength)).map(v->v.type).orElse("");
         boolean counter=(a.type.equals("INFANTRY")&&dominant.equals("ARCHER"))||(a.type.equals("ARCHER")&&dominant.equals("CAVALRY"))||(a.type.equals("CAVALRY")&&dominant.equals("INFANTRY"));
         return strength(a)*(counter?1+new com.fourbanners.server.battle.BattleEngine.Settings().counterBonus:1);

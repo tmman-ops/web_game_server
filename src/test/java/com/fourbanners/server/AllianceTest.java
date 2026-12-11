@@ -69,6 +69,18 @@ class AllianceTest {
         jdbc.update("DELETE FROM city_garrison WHERE city_id=?",target);
         jdbc.update("DELETE FROM army WHERE user_id=?",user);
     }
+    @Test void donationRequestsAreFriendlyAdvisoryAndExpireWithoutArmyAssignments() {
+        var request=new AllianceService.Request("DONATE",home,clock.instant().plusSeconds(60),5,clock.instant().plusSeconds(3600));
+        var order=alliances.issue(user,group,request);
+        assertThat(order.kind()).isEqualTo("DONATE");
+        assertThatThrownBy(()->alliances.issue(user,group,new AllianceService.Request("DONATE",target,clock.instant().plusSeconds(60),5)))
+                .isInstanceOf(com.fourbanners.server.api.ApiException.class);
+        ai.tick();
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM alliance_assignment WHERE order_id=?",Integer.class,order.id())).isZero();
+        assertThat(alliances.latest(group).status()).isEqualTo("ACTIVE");
+        clock.advance(Duration.ofSeconds(3600));ai.tick();
+        assertThat(alliances.latest(group).status()).isEqualTo("EXPIRED");
+    }
     long bot() {
         long id=auth.registerBot(uniqueName("allybot")).userId();bots.add(id);
         jdbc.update("UPDATE player_state SET country_id=? WHERE user_id=?",country,id);
@@ -76,7 +88,7 @@ class AllianceTest {
     }
     CityArmy army(long owner,String type,long count) throws Exception {
         var a=BattleEngineTest.army(UUID.randomUUID().toString(),country,10,2,count/5,count/5,count/5,count/5,count/5);
-        a.ownerId=""+owner;a.leaderId=UUID.randomUUID().toString();a.cityId=home;a.type=type;a.food=count*.03;
+        a.ownerId=""+owner;a.leaderId=UUID.randomUUID().toString();a.cityId=home;a.type=type;a.food=count*.15;
         jdbc.update("INSERT INTO army(id,user_id,leader_id,city_id,state) VALUES (?::uuid,?,?,?,?::jsonb)",a.id,owner,a.leaderId,home,mapper.writeValueAsString(a));return a;
     }
     void order(String kind,String city) {
@@ -86,6 +98,32 @@ class AllianceTest {
     void socialBot(long id,int ordinal,String personality) {
         jdbc.update("INSERT INTO ai_bot(user_id,ordinal,next_decision_at,next_alliance_at,personality) VALUES (?,?,?,?,?)",
                 id,ordinal,java.sql.Timestamp.from(clock.instant()),java.sql.Timestamp.from(clock.instant()),personality);
+    }
+
+    @Test void commanderPrioritizesRichCitiesOnlyWhenItsForceCanFightThem() throws Exception {
+        long leader=bot();army(leader,"INFANTRY",1000);alliances.transfer(user,group,leader);
+        var rich=world.world().cities().stream().filter(c->!c.id().equals(target))
+                .filter(c->world.world().routes().stream().anyMatch(r->r.from().equals(home)&&r.to().equals(c.id())||r.to().equals(home)&&r.from().equals(c.id())))
+                .filter(c->jdbc.queryForObject("SELECT count(*) FROM city_garrison WHERE city_id=?",Integer.class,c.id())==0)
+                .findFirst().orElseThrow();
+        var oldTargetMultiplier=world.city(target).multiplier();
+        try {
+            jdbc.update("UPDATE city SET multiplier=1 WHERE id=?",target);
+            jdbc.update("UPDATE city SET country_id=null,multiplier=3 WHERE id=?",rich.id());
+            var guard=BattleEngineTest.army("rich-guard","neutral",12,1,20,20,20,20,20);guard.cityId=rich.id();
+            jdbc.update("INSERT INTO city_garrison(city_id,armies) VALUES (?,?::jsonb)",rich.id(),mapper.writeValueAsString(List.of(guard)));
+            ai.tick();
+            assertThat(alliances.latest(group).cityId()).isEqualTo(rich.id());
+            alliances.cancel(leader,group);
+            guard.slots=CityArmy.distribute(4,100000);
+            jdbc.update("UPDATE city_garrison SET armies=?::jsonb WHERE city_id=?",mapper.writeValueAsString(List.of(guard)),rich.id());
+            clock.advance(Duration.ofMinutes(30));ai.tick();
+            assertThat(alliances.latest(group).cityId()).isEqualTo(target);
+        } finally {
+            jdbc.update("DELETE FROM city_garrison WHERE city_id=?",rich.id());
+            jdbc.update("UPDATE city SET country_id=?,multiplier=? WHERE id=?",rich.countryId(),rich.multiplier(),rich.id());
+            jdbc.update("UPDATE city SET multiplier=? WHERE id=?",oldTargetMultiplier,target);
+        }
     }
 
     @Test void commanderWaitAndKeepDecisionsEachConsumeThirtyMinutes() throws Exception {
@@ -126,7 +164,7 @@ class AllianceTest {
         long formed=alliances.membership(founder);
         assertThat(formed).isNotEqualTo(group);
         assertThat(alliances.group(formed).leaderId()).isEqualTo(founder);
-        assertThat(alliances.group(formed).name()).startsWith("遠征軍團");
+        assertThat(alliances.group(formed).name()).startsWith(world.world().countries().stream().filter(c->c.id().equals(country)).findFirst().orElseThrow().nameZh()+"·遠征軍團");
         assertThat(alliances.membership(user)).isEqualTo(group);
         assertThat(alliances.list(user)).hasSize(2);
         ai.tick();assertThat(alliances.list(user)).hasSize(2);
@@ -136,7 +174,7 @@ class AllianceTest {
         long establishedLeader=bot(),smallLeader=bot();
         alliances.transfer(user,group,establishedLeader);
         alliances.leave(smallLeader);long small=alliances.create(smallLeader,"小隊").id();
-        for(int i=0;i<18;i++) bot();
+        for(int i=0;i<2;i++) bot();
         long builder=bot();alliances.leave(builder);
         long loyalist=bot();alliances.leave(loyalist);
         socialBot(builder,1,"BUILDER");socialBot(loyalist,2,"LOYALIST");
@@ -182,13 +220,31 @@ class AllianceTest {
         alliances.recruitment(user,group,new AllianceService.Recruitment(1,false));
         assertThat(applicant.post(path+"/join",Map.of()).code()).isEqualTo("INVITATION_REQUIRED");
         assertThat(client.post(path+"/invite",Map.of("username",username)).status()).isEqualTo(200);
-        for(int i=0;i<29;i++) bot();
-        assertThat(alliances.group(group).capacity()).isEqualTo(30);
+        for(int i=0;i<5;i++) bot();
+        assertThat(alliances.group(group).level()).isEqualTo(1);
+        assertThat(alliances.group(group).capacity()).isEqualTo(6);
         assertThat(applicant.post(path+"/join",Map.of()).code()).isEqualTo("ALLIANCE_FULL");
-        jdbc.update("UPDATE alliance SET kills=1000 WHERE id=?",group);
-        assertThat(alliances.group(group).capacity()).isEqualTo(35);
+        jdbc.update("UPDATE alliance SET kills=1999 WHERE id=?",group);
+        assertThat(alliances.group(group).capacity()).isEqualTo(6);
+        jdbc.update("UPDATE alliance SET kills=2000 WHERE id=?",group);
+        assertThat(alliances.group(group).level()).isEqualTo(2);
+        assertThat(alliances.group(group).capacity()).isEqualTo(8);
         assertThat(applicant.post(path+"/join",Map.of()).status()).isEqualTo(200);
-        jdbc.update("UPDATE alliance SET kills=100000 WHERE id=?",group);
+        jdbc.update("UPDATE alliance SET kills=5999 WHERE id=?",group);
+        assertThat(alliances.group(group).level()).isEqualTo(2);
+        jdbc.update("UPDATE alliance SET kills=6000 WHERE id=?",group);
+        assertThat(alliances.group(group).level()).isEqualTo(3);
+        assertThat(alliances.group(group).capacity()).isEqualTo(10);
+        jdbc.update("UPDATE alliance SET kills=12000 WHERE id=?",group);
+        assertThat(alliances.group(group).level()).isEqualTo(4);
+        jdbc.update("UPDATE alliance SET kills=755999 WHERE id=?",group);
+        assertThat(alliances.group(group).level()).isEqualTo(27);
+        assertThat(alliances.group(group).capacity()).isEqualTo(58);
+        jdbc.update("UPDATE alliance SET kills=756000 WHERE id=?",group);
+        assertThat(alliances.group(group).level()).isEqualTo(28);
+        assertThat(alliances.group(group).capacity()).isEqualTo(60);
+        jdbc.update("UPDATE alliance SET kills=1000000 WHERE id=?",group);
+        assertThat(alliances.group(group).level()).isEqualTo(28);
         assertThat(alliances.group(group).capacity()).isEqualTo(60);
     }
 
@@ -307,6 +363,21 @@ class AllianceTest {
         assertThat(armies.projectedOwn(user).stream().filter(a->a.id.equals(human.id)).findFirst().orElseThrow().cityId).isEqualTo(home);
         assertThat(armies.projectedOwn(user).getFirst().arrivesAt).isNull();
     }
+    @Test void largeBattleRequiresTwentyRoundsOfFoodBeforeCommitting() throws Exception {
+        long member=bot();var force=army(member,"INFANTRY",1000);
+        var guards=new ArrayList<CityArmy>();
+        for(int i=0;i<39;i++) {
+            var guard=BattleEngineTest.army("large-"+i,"neutral",12,1,1);guard.cityId=target;guards.add(guard);
+        }
+        jdbc.update("UPDATE city_garrison SET armies=?::jsonb WHERE city_id=?",mapper.writeValueAsString(guards),target);
+        order("ATTACK",target);ai.tick();
+        assertThat(alliances.detail(user,group).assignments()).isEmpty();
+        force.food=200;
+        jdbc.update("UPDATE army SET state=?::jsonb WHERE id=?::uuid",mapper.writeValueAsString(force),force.id);
+        clock.advance(Duration.ofSeconds(30));ai.tick();
+        assertThat(alliances.detail(user,group).assignments()).hasSize(1);
+    }
+
     @Test void refuseOverwhelmingDefendersAndAssembleAtHome() throws Exception {
         long bot=bot();army(bot,"INFANTRY",500);
         var guard=BattleEngineTest.army("guard","neutral",12,4,2000,2000,2000,2000,2000);guard.cityId=target;

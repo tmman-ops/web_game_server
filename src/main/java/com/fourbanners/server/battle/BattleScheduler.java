@@ -8,7 +8,8 @@ import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 @ConditionalOnProperty(name="game.battle.scheduler-enabled", havingValue="true", matchIfMissing=true)
 public class BattleScheduler {
     private final BattleService battles;
-    public BattleScheduler(BattleService battles) { this.battles=battles; }
+    private final com.fourbanners.server.admin.SeasonGate gate;
+    public BattleScheduler(BattleService battles,com.fourbanners.server.admin.SeasonGate gate) { this.battles=battles;this.gate=gate; }
     @Scheduled(fixedDelay=250,scheduler="battleClock")
-    public void scan() { battles.tick(); }
+    public void scan() { gate.run(battles::tick); }
 }

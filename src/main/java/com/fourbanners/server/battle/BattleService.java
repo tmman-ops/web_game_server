@@ -36,12 +36,14 @@ public class BattleService {
     private final BattleSettlementService settlement;
     private final BalanceService balances;
     private final Clock clock;
+    private final CityDefenseService defenses;
     private final org.springframework.transaction.support.TransactionTemplate transaction;
     private static final org.slf4j.Logger LOG=org.slf4j.LoggerFactory.getLogger(BattleService.class);
-    private final Map<String, List<SseEmitter>> emitters = new ConcurrentHashMap<>();
+    private final Map<String, List<BattleDelivery>> emitters = new ConcurrentHashMap<>();
 
     public BattleService(JdbcTemplate jdbc, ObjectMapper mapper, CityArmyService armies, WorldService world,
-                         BattleSettlementService settlement, BalanceService balances, Clock clock, org.springframework.transaction.PlatformTransactionManager manager) {
+                         BattleSettlementService settlement, BalanceService balances, Clock clock, org.springframework.transaction.PlatformTransactionManager manager, CityDefenseService defenses) {
+        this.defenses=defenses;
         this.jdbc=jdbc; this.mapper=mapper; this.armies=armies; this.world=world;
         this.settlement=settlement; this.balances=balances; this.clock=clock;
         transaction=new org.springframework.transaction.support.TransactionTemplate(manager);
@@ -81,11 +83,13 @@ public class BattleService {
             if (a.countryId.equals(defender) || a.countryId.equals(attacker)) {
                 armies.refreshLeader(a);
                 a.arrivesAt=null; a.departsAt=null; a.targetX=null; a.targetY=null; a.destinationCityId=null;
+                a.marchRoute.clear(); a.nextHopAt=null;
                 if (a.ownerId != null) armies.saveArmy(a);
                 participants.add(a);
             } else settlement.returnHome(a);
         }
         var settings = new BattleEngine.Settings(); settings.defenderCountryId=defender;
+        settings.cityDefenseLevel=defenses.status(cityId).level();
         c.state=BattleEngine.create(participants,settings);
         c.roster=copyArmies(c.state.armies); c.visible=copyArmies(c.state.armies);
         jdbc.update("INSERT INTO battle(city_id,status,checkpoint,next_action_at) VALUES (?,'RUNNING',?::jsonb,?)",
@@ -101,6 +105,7 @@ public class BattleService {
             if (a.countryId.equals(c.defenderCountryId) || a.countryId.equals(c.attackerCountryId)) {
                 armies.refreshLeader(a);
                 a.arrivesAt=null; a.departsAt=null; a.targetX=null; a.targetY=null; a.destinationCityId=null;
+                a.marchRoute.clear(); a.nextHopAt=null;
                 c.state.pending.add(a); c.roster.add(BattleEngine.copy(a,CityArmy.class));
                 if (a.ownerId != null) armies.saveArmy(a);
             } else settlement.returnHome(a);
@@ -163,17 +168,35 @@ public class BattleService {
         long seq=c.event == null ? 0 : ((Number)c.event.get("seq")).longValue();
         state.log.removeIf(e -> ((Number)e.get("seq")).longValue()>seq);
         if (!status.equals("DONE")) state.outcome=null;
-        return new Snapshot(id,cityId,status,state,c.roster,c.event,c.durationMs);
+        var owners=c.roster.stream().map(a->a.ownerId).filter(Objects::nonNull).distinct().toList();
+        Map<String,String> names=new HashMap<>();
+        Map<String,String> leaderNames=new HashMap<>();
+        Map<String,String> leaderEnglishNames=new HashMap<>();
+        Map<String,String> leaderRarities=new HashMap<>();
+        if(!owners.isEmpty()) jdbc.query("SELECT u.id,u.username,l->>'id' AS leader_id,l->>'nameZh' AS name_zh,l->>'name' AS leader_name,l->>'rarity' AS rarity FROM game_user u LEFT JOIN player_state p ON p.user_id=u.id LEFT JOIN LATERAL jsonb_array_elements(p.state->'leaders') l ON true WHERE u.id IN ("+String.join(",",Collections.nCopies(owners.size(),"?"))+")",
+                r->{names.put(r.getString("id"),r.getString("username"));String key=r.getString("id")+":"+r.getString("leader_id");leaderNames.put(key,r.getString("name_zh"));leaderEnglishNames.put(key,r.getString("leader_name"));leaderRarities.put(key,r.getString("rarity"));},owners.stream().map(Long::valueOf).toArray());
+        var roster=copyArmies(c.roster);
+        for(var armies:List.of(state.armies,roster)) for(var army:armies) {
+            army.ownerName=names.get(army.ownerId);
+            String key=army.ownerId+":"+army.leaderId;
+            if(leaderEnglishNames.get(key)!=null) {
+                army.name=leaderEnglishNames.get(key);army.nameZh=leaderNames.get(key);army.leaderRarity=leaderRarities.get(key);
+            }
+        }
+        return new Snapshot(id,cityId,status,state,roster,c.event,c.durationMs);
     }
     public SseEmitter stream(String cityId) {
-        SseEmitter e=new SseEmitter(0L); var list=emitters.computeIfAbsent(cityId,k->new CopyOnWriteArrayList<>()); list.add(e);
-        Runnable remove=()->{list.remove(e);if(list.isEmpty())emitters.remove(cityId,list);};
+        SseEmitter e=new SseEmitter(60_000L);
+        var delivery=new BattleDelivery(e);
+        // Keep empty city lists: removing one concurrently with registration can orphan a viewer.
+        var list=emitters.computeIfAbsent(cityId,k->new CopyOnWriteArrayList<>()); list.add(delivery);
+        Runnable remove=()->{delivery.close();list.remove(delivery);};
         e.onCompletion(remove); e.onTimeout(remove); e.onError(ex->remove.run());
-        var snapshot=latest(cityId); if(snapshot!=null) try { e.send(snapshot); } catch(Exception ex) {remove.run();}
+        var snapshot=latest(cityId); if(snapshot!=null) delivery.offer(snapshot);
         return e;
     }
     private void broadcast(String cityId,Snapshot snapshot) {
-        for (var e : emitters.getOrDefault(cityId,List.of())) try {e.send(snapshot);} catch(Exception ex) {e.complete();}
+        for (var delivery : emitters.getOrDefault(cityId,List.of())) delivery.offer(snapshot);
     }
     private String json(Object value) {try{return mapper.writeValueAsString(value);}catch(Exception e){throw new IllegalStateException(e);}}
     private Checkpoint read(String json) {try{return mapper.readValue(json,Checkpoint.class);}catch(Exception e){throw new IllegalStateException(e);}}

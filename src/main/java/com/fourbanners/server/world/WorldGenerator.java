@@ -77,6 +77,41 @@ public final class WorldGenerator {
     private record P(int x, int y, double mult, boolean initial) {
     }
 
+    /** Mirrored regions, fixed counts and a minimum centre-to-centre spacing. */
+    public static World configured(long seed,int circles,int triangles,int squares,int spacing) {
+        int per=(circles+triangles+squares)/4;
+        Random random=new Random(seed);
+        List<int[]> positions=new ArrayList<>();
+        for(int y=40;y<HEIGHT/2-spacing/2;y+=spacing)
+            for(int x=40;x<WIDTH/2-spacing/2;x+=spacing)positions.add(new int[]{x,y});
+        if(positions.size()<per)throw new IllegalArgumentException("City count does not fit the requested spacing.");
+        Collections.shuffle(positions,random);
+        positions=new ArrayList<>(positions.subList(0,per));
+        positions.sort(Comparator.comparingDouble(p->Math.hypot(p[0],p[1])));
+        List<Double> multipliers=new ArrayList<>();
+        for(int i=8;i<circles/4;i++)multipliers.add(1.0);
+        for(int i=0;i<triangles/4;i++)multipliers.add(1.5);
+        for(int i=0;i<squares/4;i++)multipliers.add(3.0);
+        Collections.shuffle(multipliers,random);
+        List<City> cities=new ArrayList<>();
+        for(int q=0;q<4;q++)for(int i=0;i<per;i++) {
+            int n=cities.size();var point=positions.get(i);boolean initial=i<4;
+            double mult=i<8?1:multipliers.get(i-8);
+            String[] prefix=PREFIXES[n/SUFFIXES.length%PREFIXES.length],suffix=SUFFIXES[n%SUFFIXES.length];
+            cities.add(new City(String.format("city-%03d",n+1),prefix[0]+suffix[0],prefix[1]+suffix[1],
+                    q%2==0?point[0]:WIDTH-point[0],q<2?point[1]:HEIGHT-point[1],initial?COUNTRIES.get(q).id():null,mult,initial,initial?0:neutralSoldiers(mult)));
+        }
+        // Connect non-starting cities first, then attach each starting city only to circles.
+        List<Route> roads=new ArrayList<>(routes(cities.stream().filter(c->!c.initial()).toList()));
+        for(var city:cities)if(city.initial()) {
+            cities.stream().filter(c->!c.initial()&&c.multiplier()==1&&region(c)==region(city))
+                    .sorted(Comparator.comparingDouble(c->dist(city,c))).limit(2).forEach(c->{
+                        roads.add(city.id().compareTo(c.id())<0?new Route(city.id(),c.id()):new Route(c.id(),city.id()));
+                    });
+        }
+        return new World(COUNTRIES,List.copyOf(cities),List.copyOf(roads));
+    }
+
     private static World tryGenerate(Random rnd) {
         List<int[]> pts = new ArrayList<>();
         // Starting cluster near the corner, high-value cluster near the map centre.

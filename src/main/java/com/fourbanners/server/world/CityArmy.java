@@ -8,8 +8,11 @@ import java.util.List;
 public class CityArmy {
     public String id;
     public String ownerId;
+    public String ownerName;
     public String leaderId;
     public String name;
+    public String nameZh;
+    public String leaderRarity;
     public String countryId;
     public String color;
     public String cityId;
@@ -31,6 +34,10 @@ public class CityArmy {
     public Instant departsAt;
     public Instant arrivesAt;
     public Instant stationedAt;
+    /** Remaining cities on a player-planned march; destinationCityId/arrivesAt remain the final destination/ETA. */
+    public List<String> marchRoute = new ArrayList<>();
+    public Instant nextHopAt;
+    public int marchSecondsPerHop;
 
     public record Slot(int tier, long count) { }
 

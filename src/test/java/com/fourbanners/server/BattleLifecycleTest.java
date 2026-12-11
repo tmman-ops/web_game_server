@@ -94,6 +94,8 @@ class BattleLifecycleTest {
         battles.tick();
         assertThat(jdbc.queryForObject("SELECT city_id FROM army WHERE id=?::uuid",String.class,a.id)).isEqualTo(city);
         assertThat(armies.city(city).mode()).isEqualTo("BATTLE");
+        var publicBattle=client.get("/api/cities/"+city+"/battle").body().path("battle");
+        assertThat(publicBattle.path("roster").findValuesAsText("ownerName")).contains(me.at("/player/username").asText());
         assertThat(world.world().cities().stream().filter(c->c.id().equals(city)).findFirst().orElseThrow().battleActive()).isTrue();
         assertThat(client.post("/api/armies/"+a.id+"/position",Map.of("x",3,"y",3)).code()).isEqualTo("ARMY_IN_BATTLE");
         var settings=BattleEngineTest.settings(); settings.defenderCountryId="neutral";

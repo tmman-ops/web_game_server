@@ -56,6 +56,16 @@ public class EconomyController {
         return economy.recruit(p.userId(), require(body).cityId());
     }
 
+    @PostMapping("/api/leaders/{id}/dismiss")
+    MeResponse dismiss(@AuthenticationPrincipal GamePrincipal p,@PathVariable String id) {
+        return economy.dismissLeader(p.userId(),id);
+    }
+
+    @PostMapping("/api/lands/{id}/abandon")
+    MeResponse abandon(@AuthenticationPrincipal GamePrincipal p,@PathVariable String id) {
+        return economy.abandonLand(p.userId(),id);
+    }
+
     @PostMapping("/api/lands/{landId}/train")
     MeResponse train(@AuthenticationPrincipal GamePrincipal p, @PathVariable String landId,
                      @RequestBody(required = false) TrainRequest body) {

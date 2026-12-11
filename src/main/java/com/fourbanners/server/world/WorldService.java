@@ -162,7 +162,7 @@ public class WorldService {
         });
     }
 
-    private void load() {
+    public void load() {
         season = jdbc.queryForObject("SELECT season_id, season_name, starts_at, ends_at, status FROM world_meta WHERE id = 1",
                 (rs, i) -> new SeasonDto(rs.getString(1), rs.getString(2), rs.getTimestamp(3).toInstant().toString(),
                         rs.getTimestamp(4).toInstant().toString(), rs.getString(5)));

@@ -68,12 +68,15 @@ public class AiPilotService {
     private final TransactionTemplate nestedTx;
     private final java.util.concurrent.ExecutorService workers;
     private final com.fourbanners.server.alliance.AllianceService alliances;
+    private final com.fourbanners.server.world.CityDefenseService defenses;
 
     public AiPilotService(JdbcTemplate jdbc, AuthService auth, EconomyService economy, CityArmyService armies,
                           WorldService world, BalanceService balances, ObjectMapper mapper, Clock clock,
                           TransactionTemplate tx, PlatformTransactionManager transactionManager,
                           com.fourbanners.server.alliance.AllianceService alliances,
-                          @org.springframework.beans.factory.annotation.Qualifier("aiWorkers") java.util.concurrent.ExecutorService workers) {
+                          @org.springframework.beans.factory.annotation.Qualifier("aiWorkers") java.util.concurrent.ExecutorService workers,
+                          com.fourbanners.server.world.CityDefenseService defenses) {
+        this.defenses=defenses;
         this.workers=workers;
         this.alliances=alliances;
         this.jdbc = jdbc; this.auth = auth; this.economy = economy; this.armies = armies;
@@ -189,6 +192,31 @@ public class AiPilotService {
         MeResponse state = s.privateState();
         if (state.lands().isEmpty()) return new Plan("No surviving land; awaiting resettlement.", List.of(), new ArrayList<>());
         long money = state.player().money();
+        if(state.leaders().size()>=balances.current().maxLeaders() && state.recruitAvailableAt()==null
+                && money>=balances.current().recruitCost()*3) {
+            var replace=state.leaders().stream().filter(l->List.of("C","D","E").contains(l.rarity())
+                    && s.ownArmies().stream().noneMatch(a->l.id().equals(a.leaderId)))
+                    .min(java.util.Comparator.comparingInt(l->l.attack()+l.speed()+l.leadership())).orElse(null);
+            var safe=s.publicWorld().cities().stream().filter(c->state.player().countryId().equals(c.countryId())&&!c.battleActive()).findFirst().orElse(null);
+            if(replace!=null&&safe!=null)return new Plan("Replace an unused low-tier leader while retaining a recruitment budget.",List.of(
+                    new Action("DISMISS_LEADER","Free a leader slot.",Map.of("leaderId",replace.id())),
+                    new Action("RECRUIT","Recruit a replacement.",Map.of("cityId",safe.id()))),new ArrayList<>(List.of(new Outcome(0,"PENDING",null,null),new Outcome(1,"PENDING",null,null))));
+        }
+        if(state.lands().size()>=balances.current().maxLands()&&money>=balances.current().landCost()*2) {
+            var target=s.publicWorld().cities().stream().filter(c->state.player().countryId().equals(c.countryId())&&!c.battleActive()
+                    &&state.lands().stream().noneMatch(l->l.cityId().equals(c.id())))
+                    .max(java.util.Comparator.comparingDouble(WorldService.CityDto::multiplier)).orElse(null);
+            if(target!=null) {
+                var replace=state.lands().stream().filter(l->l.soldiers().stream().noneMatch(t->t.count()>0)
+                        &&state.jobs().stream().noneMatch(j->l.id().equals(j.landId())||l.id().equals(j.targetLandId()))
+                        &&s.ownArmies().stream().noneMatch(a->l.cityId().equals(a.cityId))
+                        &&s.publicWorld().cities().stream().anyMatch(c->c.id().equals(l.cityId())&&!c.battleActive()&&c.multiplier()<target.multiplier()))
+                        .min(java.util.Comparator.comparingDouble(l->s.publicWorld().cities().stream().filter(c->c.id().equals(l.cityId())).findFirst().orElseThrow().multiplier())).orElse(null);
+                if(replace!=null)return new Plan("Replace a safe unused lower-production land.",List.of(
+                        new Action("ABANDON_LAND","Free land quota for a higher-production city.",Map.of("landId",replace.id())),
+                        new Action("ESTABLISH_LAND","Establish higher-production land.",Map.of("cityId",target.id()))),new ArrayList<>(List.of(new Outcome(0,"PENDING",null,null),new Outcome(1,"PENDING",null,null))));
+            }
+        }
         // Persisted round-robin focus gives secondary lands their own construction/training budget.
         // Modulo handles lost lands; dry runs and resumed decisions do not advance the cursor.
         MeResponse.LandDto land = state.lands().get(landIndex % state.lands().size());
@@ -202,15 +230,40 @@ public class AiPilotService {
         String reasonPrefix = "[" + personality.label + " · " + purpose + "] ";
 
         // Reserve deployment actions before spending the action budget on economy work.
-        List<CityArmy> candidates = new ArrayList<>(s.allianceId()==null?s.ownArmies():List.of());
+        Set<String> committed=new HashSet<>(jdbc.queryForList("SELECT a.army_id::text FROM alliance_assignment a JOIN alliance_order o ON o.id=a.order_id WHERE a.user_id=? AND a.status IN ('PLANNED','MOVING','ARRIVED') AND o.status='ACTIVE' AND o.expires_at>?",
+                String.class,Long.valueOf(state.player().id()),Timestamp.from(s.observedAt())));
+        List<CityArmy> candidates = new ArrayList<>(s.ownArmies().stream().filter(a->!committed.contains(a.id)).toList());
         java.util.Collections.shuffle(candidates, new Random(username.hashCode() ^ s.observedAt().toEpochMilli()));
         int deploying = (int)candidates.stream().filter(a -> a.destinationCityId != null).count();
         int quota = (candidates.size() + 1) / 2;
+        Map<String, Long> supplyBudgets = new java.util.HashMap<>();
+        state.lands().forEach(l -> supplyBudgets.put(l.id(), l.food()));
         for (var army : candidates) {
             if (deploying >= quota || actions.size() >= MAX_ACTIONS) break;
             if (army.arrivesAt != null || army.destinationCityId != null) continue;
             var source = s.publicWorld().cities().stream().filter(c -> c.id().equals(army.cityId)).findFirst().orElse(null);
             if (source == null || source.battleActive() || !state.player().countryId().equals(source.countryId())) continue;
+            int participants = s.objective() == null ? 0 : armies.visibleAt(s.objective().cityId()).size()
+                    + jdbc.queryForObject("SELECT count(*) FROM alliance_assignment WHERE order_id=? AND status IN ('PLANNED','MOVING','ARRIVED')", Integer.class, s.objective().id());
+            long desiredFood = (long)Math.ceil(AllianceAiService.targetFood(army, participants));
+            var supplyLand = state.lands().stream().filter(l -> l.cityId().equals(army.cityId)).findFirst().orElse(null);
+            if (army.food < desiredFood && supplyLand != null) {
+                long needed = (long)Math.ceil(desiredFood - army.food);
+                if (supplyBudgets.get(supplyLand.id()) >= needed) {
+                    actions.add(new Action("RESUPPLY", "Prepare food before departure; keep the current soldiers.",
+                            Map.of("armyId", army.id, "landId", supplyLand.id(), "food", desiredFood)));
+                    supplyBudgets.compute(supplyLand.id(), (id, available) -> available-needed);
+                    if (supplyLand.id().equals(land.id())) food -= needed;
+                    continue;
+                }
+            }
+            // Do not abandon a city with visible incoming hostiles for a solo expedition.
+            if (threatened(s,source)) continue;
+            if (army.food < AllianceAiService.requiredFood(army, 1)) continue;
+            var independent=independentAction(s,army,personality);
+            if(independent!=null) { actions.add(independent); deploying++; continue; }
+            // Alliance members keep unused reserves nearby rather than randomly roaming.
+            if(s.allianceId()!=null) continue;
             List<String> targets = new ArrayList<>();
             for (var route : s.publicWorld().routes()) {
                 String target = route.from().equals(army.cityId) ? route.to() : route.to().equals(army.cityId) ? route.from() : null;
@@ -347,17 +400,18 @@ public class AiPilotService {
             if(s.allianceId()!=null || personality.militarySpecialist())break;
         }
 
-        // Establish a second land if money is high and purpose allows
+        // Expand within the same land limit as humans, prioritizing productive cities.
         if ((purpose.contains("land") || purpose.contains("expand") || money > (personality==AiPersonality.EXPANDER?800:1500))
-                && state.lands().size() < 3 && actions.size() < MAX_ACTIONS && money >= balances.current().landCost()) {
+                && state.lands().size() < balances.current().maxLands() && actions.size() < MAX_ACTIONS && money >= balances.current().landCost()) {
             // Pick a friendly city that is not the current one
             String home = land.cityId();
             String country = state.player().countryId();
-            for (var city : s.publicWorld().cities()) {
+            for (var city : s.publicWorld().cities().stream().sorted(java.util.Comparator.comparingDouble(WorldService.CityDto::multiplier).reversed()).toList()) {
                 if (country.equals(city.countryId()) && !home.equals(city.id()) && !city.battleActive()
                         && state.lands().stream().noneMatch(l -> l.cityId().equals(city.id()))) {
                     actions.add(new Action("ESTABLISH_LAND", reasonPrefix + "Establish land in " + city.id() + ".",
                             Map.of("cityId", city.id())));
+                    money -= balances.current().landCost();
                     break;
                 }
             }
@@ -367,13 +421,25 @@ public class AiPilotService {
         if (leader!=null && actions.size() < MAX_ACTIONS) {
             var stock = land.soldiers().stream().filter(v -> v.count() > 0)
                     .max(java.util.Comparator.comparingLong(MeResponse.SoldierDto::count)).orElse(null);
-            double supplyPerSoldier = 5 * new com.fourbanners.server.battle.BattleEngine.Settings().foodPerSoldier;
+            double supplyPerSoldier = AllianceAiService.TARGET_FOOD_ROUNDS * new com.fourbanners.server.battle.BattleEngine.Settings().foodPerSoldier;
             long soldiers = stock == null ? 0 : Math.min(Math.min(stock.count(), leader.leadership() * 20L), (long)Math.floor(food / supplyPerSoldier));
             if (soldiers >= AllianceAiService.MIN_SOLDIERS) {
-                actions.add(new Action("FORM", reasonPrefix + "Form available soldiers across five slots with five rounds of food.",
+                actions.add(new Action("FORM", reasonPrefix + "Form available soldiers across five slots with fifteen rounds of food.",
                         Map.of("landId", land.id(), "leaderId", leader.id(), "type", stock.type(),
                                "tier", stock.tier(), "food", (long)Math.ceil(soldiers * supplyPerSoldier), "x", 10, "y", 10,
                                "slots", 5, "totalCount", soldiers)));
+            }
+        }
+        if(actions.size()<MAX_ACTIONS && money>Math.max(10000,balances.current().recruitCost()*2)) {
+            var requests=s.allianceId()==null?List.<com.fourbanners.server.alliance.AllianceService.Order>of():alliances.orders(s.allianceId()).stream()
+                    .filter(o->o.kind().equals("DONATE")&&o.status().equals("ACTIVE")&&o.expiresAt().isAfter(s.observedAt())).toList();
+            var target=s.publicWorld().cities().stream().filter(c->state.player().countryId().equals(c.countryId())&&!c.battleActive())
+                    .filter(c->defenses.status(c.id()).level()<3)
+                    .max(java.util.Comparator.comparingDouble(c->donationScore(s,c,requests,personality))).orElse(null);
+            if(target!=null && donationScore(s,target,requests,personality)>0) {
+                long reserve=Math.max(10000,balances.current().recruitCost()*2);
+                long amount=Math.min(200000-defenses.status(target.id()).donations(),Math.min(10000,(money-reserve)/5));
+                if(amount>0)actions.add(new Action("DONATE","Fund home lands, frontier defenses or an alliance request while keeping an economy reserve.",Map.of("cityId",target.id(),"amount",amount)));
             }
         }
         List<Outcome> outcomes = new ArrayList<>();
@@ -383,6 +449,43 @@ public class AiPilotService {
     }
 
 
+
+    private double donationScore(Snapshot s,WorldService.CityDto city,List<com.fourbanners.server.alliance.AllianceService.Order> requests,AiPersonality personality) {
+        double score=s.privateState().lands().stream().anyMatch(l->l.cityId().equals(city.id()))?40:0;
+        boolean frontier=s.publicWorld().routes().stream().anyMatch(r->{
+            String next=r.from().equals(city.id())?r.to():r.to().equals(city.id())?r.from():null;
+            return next!=null&&s.publicWorld().cities().stream().anyMatch(c->c.id().equals(next)&&c.countryId()!=null&&!city.countryId().equals(c.countryId()));
+        });
+        if(frontier)score+=60*personality.caution;
+        score+=requests.stream().filter(o->o.cityId().equals(city.id())).mapToInt(com.fourbanners.server.alliance.AllianceService.Order::priority).max().orElse(0)*25*personality.cooperation;
+        return score;
+    }
+
+    private boolean threatened(Snapshot s,WorldService.CityDto city) {
+        return city.battleActive() || s.publicMovements().stream().anyMatch(m->city.id().equals(m.destinationCityId()) && !s.privateState().player().countryId().equals(m.countryId()));
+    }
+
+    private Action independentAction(Snapshot s,CityArmy army,AiPersonality personality) {
+        long count=army.slots.stream().mapToLong(CityArmy.Slot::count).sum();
+        double food=AllianceAiService.requiredFood(army, 1);
+        if(count<AllianceAiService.MIN_SOLDIERS || army.food<food) return null;
+        var neighbours=s.publicWorld().cities().stream().filter(c->s.publicWorld().routes().stream().anyMatch(r->
+                r.from().equals(army.cityId)&&r.to().equals(c.id()) || r.to().equals(army.cityId)&&r.from().equals(c.id()))).toList();
+        String country=s.privateState().player().countryId();
+        var defence=neighbours.stream().filter(c->country.equals(c.countryId())&&threatened(s,c))
+                .max(java.util.Comparator.comparingDouble(WorldService.CityDto::multiplier));
+        if(defence.isPresent()) return new Action("MARCH","Independently reinforce a publicly threatened friendly city.",Map.of("armyId",army.id,"targetCity",defence.get().id()));
+        // Neutral garrisons are public. Do not inspect hidden enemy-country troop counts.
+        for(var target:neighbours.stream().sorted(java.util.Comparator.comparingDouble(WorldService.CityDto::multiplier).reversed()).toList()) if(target.countryId()==null&&!target.battleActive()) {
+            var defenders=armies.visibleAt(target.id());
+            if (army.food < AllianceAiService.requiredFood(army, defenders.size()+1)) continue;
+            double enemy=AllianceAiService.defendingStrength(defenders,defenses.status(target.id()));
+            boolean contested=s.publicMovements().stream().anyMatch(m->target.id().equals(m.destinationCityId())&&!country.equals(m.countryId()));
+            if(!contested && AllianceAiService.effective(army,defenders)>=enemy*1.3*personality.caution)
+                return new Action("ATTACK","Independent attack: sufficient strength and food against a visible neutral garrison.",Map.of("armyId",army.id,"targetCity",target.id()));
+        }
+        return null;
+    }
 
     private String readExternalPurpose(String username) {
         try {
@@ -404,7 +507,7 @@ public class AiPilotService {
         String external = readExternalPurpose(username);
         if (external != null && !external.isBlank()) return external;
         boolean lowResources = wood < 100 || iron < 100 || food < 100;
-        boolean hasFewLands = state.lands().size() < 3;
+        boolean hasFewLands = state.lands().size() < balances.current().maxLands();
 
         if (lowResources) return "build more resources";
         if (hasFewLands && money > 5000 && !personality.militarySpecialist()) return "establish another land";
@@ -513,8 +616,26 @@ public class AiPilotService {
 
     private void execute(long userId, Action action) {
         Map<String, Object> a = action.arguments();
+        if(action.kind().equals("MARCH") || action.kind().equals("ATTACK")) {
+            balances.current(); armies.lockCommands();
+            if(jdbc.queryForObject("SELECT count(*) FROM alliance_assignment a JOIN alliance_order o ON o.id=a.order_id WHERE a.army_id=?::uuid AND a.status IN ('PLANNED','MOVING','ARRIVED') AND o.status='ACTIVE' AND o.expires_at>?",
+                    Integer.class,string(a,"armyId"),Timestamp.from(clock.instant()))>0)
+                throw ApiException.conflict("ARMY_COMMITTED","Army is committed to an active alliance order.");
+            var army=armies.projectedOwn(userId).stream().filter(v->v.id.equals(string(a,"armyId"))).findFirst().orElseThrow();
+            if(army.food<AllianceAiService.requiredFood(army,armies.visibleAt(string(a,"targetCity")).size()+1))
+                throw ApiException.conflict("INSUFFICIENT_RESOURCES","Resupply before departure.");
+        }
         switch (action.kind()) {
+            case "RESUPPLY" -> {
+                var army = armies.projectedOwn(userId).stream().filter(v -> v.id.equals(string(a,"armyId"))).findFirst().orElseThrow();
+                var slots = new ArrayList<>(army.slots);
+                while(slots.size()<5)slots.add(new CityArmy.Slot(1,0));
+                armies.supplies(userId, army.id, new CityArmyService.Supplies(string(a,"landId"), slots, (double)longVal(a,"food")));
+            }
+            case "DONATE" -> defenses.donate(userId,string(a,"cityId"),longVal(a,"amount"));
             case "RECRUIT" -> economy.recruit(userId, string(a, "cityId"));
+            case "DISMISS_LEADER" -> economy.dismissLeader(userId,string(a,"leaderId"));
+            case "ABANDON_LAND" -> economy.abandonLand(userId,string(a,"landId"));
             case "BUILD" -> economy.build(userId, string(a, "landId"), integer(a, "slot"), string(a, "type"));
             case "TRAIN" -> economy.train(userId, string(a, "landId"), string(a, "type"), integer(a, "tier"), integer(a, "count"));
             case "INVENT" -> economy.invent(userId, string(a, "landId"), string(a, "type"), integer(a, "tier"));
@@ -542,10 +663,14 @@ public class AiPilotService {
             throw new IllegalArgumentException("AI plan must contain at most " + MAX_ACTIONS + " actions and one outcome per action");
         }
         for (Action a : plan.actions()) {
-            if (a == null || a.arguments() == null || !List.of("RECRUIT", "BUILD", "TRAIN", "INVENT", "MARCH", "ATTACK", "ESTABLISH_LAND", "FORM", "SCOUT").contains(a.kind()))
+            if (a == null || a.arguments() == null || !List.of("DISMISS_LEADER", "ABANDON_LAND", "RESUPPLY", "DONATE", "RECRUIT", "BUILD", "TRAIN", "INVENT", "MARCH", "ATTACK", "ESTABLISH_LAND", "FORM", "SCOUT").contains(a.kind()))
                 throw new IllegalArgumentException("Malformed or unsupported AI action");
             switch (a.kind()) {
+                case "RESUPPLY" -> { string(a.arguments(),"armyId");string(a.arguments(),"landId");longVal(a.arguments(),"food"); }
+                case "DONATE" -> { string(a.arguments(),"cityId");longVal(a.arguments(),"amount"); }
                 case "RECRUIT" -> string(a.arguments(), "cityId");
+                case "DISMISS_LEADER" -> string(a.arguments(),"leaderId");
+                case "ABANDON_LAND" -> string(a.arguments(),"landId");
                 case "BUILD" -> {
                     string(a.arguments(), "landId"); string(a.arguments(), "type"); integer(a.arguments(), "slot");
                 }

@@ -137,6 +137,66 @@ class CityArmyApiTest extends IntegrationTestBase {
     }
 
     @Test
+    void remoteDispatchPersistsEachLegAndStopsWhenAnIntermediateCityIsLost() throws Exception {
+        var c=player("remote");var me=c.get("/api/me").body();
+        long user=me.at("/player/id").asLong();String home=me.at("/lands/0/cityId").asText();
+        String country=me.at("/player/countryId").asText();
+        var map=c.get("/api/world").body();var roads=map.get("routes");
+        var peaceful=new HashSet<String>();
+        for(var city:map.get("cities"))if(!city.get("battleActive").asBoolean())peaceful.add(city.get("id").asText());
+        var neighbors=new HashSet<String>();
+        for(var r:roads) {
+            if(r.get("from").asText().equals(home))neighbors.add(r.get("to").asText());
+            if(r.get("to").asText().equals(home))neighbors.add(r.get("from").asText());
+        }
+        String via=null,target=null;
+        for(var r:roads) {
+            String from=r.get("from").asText(),to=r.get("to").asText();
+            if(neighbors.contains(to)){String swap=from;from=to;to=swap;}
+            if(neighbors.contains(from)&&!neighbors.contains(to)&&!to.equals(home)&&peaceful.contains(from)&&peaceful.contains(to)){via=from;target=to;break;}
+        }
+        assertThat(via).isNotNull();assertThat(target).isNotNull();
+        String original=jdbc.queryForObject("SELECT country_id FROM city WHERE id=?",String.class,via);
+        var slow=movingArmy(user,home,clock.instant());var fast=movingArmy(user,home,clock.instant());
+        for(var a:List.of(slow,fast)) {
+            a.arrivesAt=null;a.departsAt=null;a.destinationCityId=null;a.countryId=country;
+            a.type=a==slow?"INFANTRY":"CAVALRY";a.slots=List.of(new CityArmy.Slot(1,100));
+            jdbc.update("INSERT INTO army(id,user_id,leader_id,city_id,state) VALUES (?::uuid,?,?,?,?::jsonb)",a.id,user,a.leaderId,home,mapper.writeValueAsString(a));
+        }
+        var request=Map.of("armyIds",List.of(slow.id,fast.id),"cityId",target);
+        try {
+            jdbc.update("UPDATE city SET country_id=? WHERE id=?",country,via);
+            Instant start=clock.instant();
+            var preview=c.post("/api/armies/attack-plan",request);
+            assertThat(preview.status()).as(preview.body().toString()).isEqualTo(200);
+            assertThat(preview.body().at("/arrivesAt").asText()).isEqualTo(start.plusSeconds(240).toString());
+            assertThat(preview.body().at("/departures/1/departsAt").asText()).isEqualTo(start.plusSeconds(120).toString());
+            assertThat(armies.own(user)).allSatisfy(a->assertThat(a.arrivesAt).isNull());
+            assertThat(c.post("/api/armies/attack-batch",request).body()).isEqualTo(preview.body());
+            clock.advance(Duration.ofSeconds(120));
+            // Each read reloads the route from PostgreSQL, rather than retaining a planner object.
+            var midway=armies.own(user).stream().filter(a->a.id.equals(slow.id)).findFirst().orElseThrow();
+            assertThat(midway.cityId).isEqualTo(via);assertThat(midway.destinationCityId).isEqualTo(target);
+            assertThat(midway.arrivesAt).isEqualTo(start.plusSeconds(240));
+            clock.advance(Duration.ofSeconds(120));
+            String destination=target;
+            assertThat(armies.own(user)).allSatisfy(a->{assertThat(a.cityId).isEqualTo(destination);assertThat(a.arrivesAt).isNull();assertThat(a.marchRoute).isEmpty();});
+
+            // Repeat from home; a captured intermediate must stop the march, not be crossed invisibly.
+            for(var a:List.of(slow,fast))armies.saveArmy(a);
+            assertThat(c.post("/api/armies/attack-batch",request).status()).isEqualTo(200);
+            jdbc.update("UPDATE city SET country_id=NULL WHERE id=?",via);
+            clock.advance(Duration.ofSeconds(300));
+            String interruption=via;
+            assertThat(armies.own(user)).allSatisfy(a->{assertThat(a.cityId).isEqualTo(interruption);assertThat(a.arrivesAt).isNull();});
+            for(var a:List.of(slow,fast))armies.saveArmy(a);
+            assertThat(c.post("/api/armies/attack-plan",request).code()).isEqualTo("NO_ROUTE");
+        } finally {
+            jdbc.update("UPDATE city SET country_id=? WHERE id=?",original,via);
+        }
+    }
+
+    @Test
     void chosenCountryAndStableNeutralDeployment() {
         ApiClient c = client();
         JsonNode world = c.get("/api/world").body();

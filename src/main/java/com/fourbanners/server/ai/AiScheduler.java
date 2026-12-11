@@ -10,14 +10,20 @@ import org.springframework.stereotype.Component;
 public class AiScheduler {
     private static final Logger log = LoggerFactory.getLogger(AiScheduler.class);
     private final AiPilotService pilot;
+    private final com.fourbanners.server.admin.SeasonGate gate;
 
-    public AiScheduler(AiPilotService pilot) {
+    public AiScheduler(AiPilotService pilot,com.fourbanners.server.admin.SeasonGate gate) {
         this.pilot = pilot;
+        this.gate = gate;
     }
 
     /** Check every 60 seconds and execute any due bot decisions. */
     @Scheduled(fixedDelay = 60_000, initialDelay = 30_000, scheduler="aiClock")
     public void runDueBots() {
+        gate.run(this::run);
+    }
+
+    private void run() {
         try {
             var result = pilot.runDue(true);
             if (result.due() > 0) {

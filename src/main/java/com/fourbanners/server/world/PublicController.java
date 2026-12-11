@@ -76,7 +76,7 @@ public class PublicController {
                 b.maxLeaders(), b.baseCapacity(), b.warehouseCapacityPerLevel(), b.rules(), snap.revision(), b.invention());
     }
 
-    public record PlayerSummary(String username, String countryId, double money, int lands, int level, int kills, boolean bot) {}
+    public record PlayerSummary(String username, String countryId, double money, int lands, int level, long kills, boolean bot) {}
 
     @GetMapping("/api/players")
     List<PlayerSummary> players() {
@@ -84,8 +84,7 @@ public class PublicController {
             SELECT u.username, ps.country_id,
                    COALESCE((ps.state->>'money')::double precision, 0) as money,
                    COALESCE(jsonb_array_length(ps.state->'lands'), 0) as lands,
-                   COALESCE((ps.state->>'level')::int, 1) as level,
-                   COALESCE((ps.state->>'kills')::int, 0) as kills,
+                   COALESCE((ps.state->>'kills')::bigint, 0) as kills,
                    u.is_bot
             FROM player_state ps
             JOIN game_user u ON u.id = ps.user_id
@@ -95,8 +94,33 @@ public class PublicController {
                 rs.getString("country_id"),
                 rs.getDouble("money"),
                 rs.getInt("lands"),
-                rs.getInt("level"),
-                rs.getInt("kills"),
+                com.fourbanners.server.economy.Progression.level(rs.getLong("kills"), com.fourbanners.server.economy.Progression.PLAYER_BASE),
+                rs.getLong("kills"),
                 rs.getBoolean("is_bot")));
+    }
+
+    public record RankEntry(String id, String name, String nameZh, String countryId, long kills,long soldiers) {
+        public RankEntry(String id,String name,String nameZh,String countryId,long kills){this(id,name,nameZh,countryId,kills,0);}
+    }
+    public record Rankings(List<RankEntry> players, List<RankEntry> alliances, List<RankEntry> countries) {}
+
+    @GetMapping("/api/rankings")
+    public Rankings rankings() {
+        var players = jdbc.query("""
+            SELECT u.id::text AS id, u.username AS name, ps.country_id,
+                   coalesce((ps.state->>'kills')::bigint,0) AS kills
+            FROM player_state ps JOIN game_user u ON u.id=ps.user_id
+            ORDER BY kills DESC, u.id
+            """, (r,i)->new RankEntry(r.getString("id"),r.getString("name"),r.getString("name"),r.getString("country_id"),r.getLong("kills")));
+        var alliances = jdbc.query("SELECT id::text,name,country_id,kills FROM alliance ORDER BY kills DESC,id",
+            (r,i)->new RankEntry(r.getString("id"),r.getString("name"),r.getString("name"),r.getString("country_id"),r.getLong("kills")));
+        var countries = jdbc.query("""
+            SELECT c.id,c.name,c.name_zh,
+              (SELECT coalesce(sum((p.state->>'kills')::bigint),0) FROM player_state p WHERE p.country_id=c.id) AS kills,
+              (SELECT coalesce(sum((s->>'count')::bigint),0) FROM army a JOIN player_state p ON p.user_id=a.user_id, jsonb_array_elements(a.state->'slots') s WHERE p.country_id=c.id)
+              + (SELECT coalesce(sum((s->>'count')::bigint),0) FROM player_state p,jsonb_array_elements(p.state->'lands') l,jsonb_array_elements(l->'soldiers') s WHERE p.country_id=c.id) AS soldiers
+            FROM country c ORDER BY kills DESC,c.id
+            """, (r,i)->new RankEntry(r.getString("id"),r.getString("name"),r.getString("name_zh"),r.getString("id"),r.getLong("kills"),r.getLong("soldiers")));
+        return new Rankings(players,alliances,countries);
     }
 }
