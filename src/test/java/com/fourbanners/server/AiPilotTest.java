@@ -196,7 +196,7 @@ class AiPilotTest extends IntegrationTestBase {
         assertThat(jdbc.queryForObject("SELECT count(*) FROM game_user WHERE is_bot", Integer.class)).isEqualTo(10);
         assertThat(jdbc.queryForObject("SELECT count(DISTINCT user_id) FROM ai_bot", Integer.class)).isEqualTo(10);
         assertThat(jdbc.queryForObject("SELECT extract(epoch FROM max(next_decision_at)-min(next_decision_at))::bigint FROM ai_bot",
-                Long.class)).isEqualTo(Duration.ofMinutes(27).toSeconds());
+                Long.class)).isEqualTo(AiPilotService.STAGGER.multipliedBy(9).toSeconds());
         WorldService.WorldDto publicWorld = world.world();
         long countryMembers = publicWorld.countries().stream().mapToLong(WorldService.CountryDto::playerCount).sum();
         assertThat(countryMembers).isEqualTo(publicWorld.population().human() + publicWorld.population().ai());
@@ -225,7 +225,39 @@ class AiPilotTest extends IntegrationTestBase {
         assertThat(jdbc.queryForObject("SELECT count(*) FROM player_state WHERE jsonb_array_length(state->'leaders')=1", Integer.class))
                 .isGreaterThanOrEqualTo(10);
         assertThat(jdbc.queryForObject("SELECT min(next_decision_at) >= ? FROM ai_bot", Boolean.class,
-                Timestamp.from(clock.instant().plus(Duration.ofMinutes(30))))).isTrue();
+                Timestamp.from(clock.instant().plus(AiPilotService.INTERVAL)))).isTrue();
+    }
+
+    @Test
+    void cleanupOldDecisionsDeletesExpiredNonRunningRowsOnly() {
+        pilot.initializePopulation(1);
+        long bot = jdbc.queryForObject("SELECT user_id FROM ai_bot WHERE ordinal=1", Long.class);
+        var now = clock.instant();
+        jdbc.update("INSERT INTO ai_decision(bot_user_id,due_at,decided_at,snapshot,plan,status) VALUES (?,?,?,'{}'::jsonb,'{}'::jsonb,'EXECUTED')",
+                bot, Timestamp.from(now.minus(Duration.ofDays(4))), Timestamp.from(now.minus(Duration.ofDays(4))));
+        jdbc.update("INSERT INTO ai_decision(bot_user_id,due_at,decided_at,snapshot,plan,status) VALUES (?,?,?,'{}'::jsonb,'{}'::jsonb,'DRY_RUN')",
+                bot, Timestamp.from(now.minus(Duration.ofDays(3).plusMinutes(1))), Timestamp.from(now.minus(Duration.ofDays(3).plusMinutes(1))));
+        jdbc.update("INSERT INTO ai_decision(bot_user_id,due_at,decided_at,snapshot,plan,status) VALUES (?,?,?,'{}'::jsonb,'{}'::jsonb,'RUNNING')",
+                bot, Timestamp.from(now.minus(Duration.ofDays(5))), Timestamp.from(now.minus(Duration.ofDays(5))));
+        jdbc.update("INSERT INTO ai_decision(bot_user_id,due_at,decided_at,snapshot,plan,status) VALUES (?,?,?,'{}'::jsonb,'{}'::jsonb,'EXECUTED')",
+                bot, Timestamp.from(now.minus(Duration.ofDays(2))), Timestamp.from(now.minus(Duration.ofDays(2))));
+
+        int deleted = pilot.cleanupOldDecisions();
+        assertThat(deleted).isEqualTo(2);
+        assertThat(jdbc.queryForList("SELECT status FROM ai_decision WHERE bot_user_id=? ORDER BY id", String.class, bot))
+                .containsExactly("RUNNING", "EXECUTED");
+    }
+
+    @Test
+    void runDueProcessesLargerBatchesAndStaggersAcrossThirtyMinuteCycle() {
+        pilot.initializePopulation(35);
+        assertThat(jdbc.queryForObject("SELECT extract(epoch FROM max(next_decision_at)-min(next_decision_at))::bigint FROM ai_bot",
+                Long.class)).isLessThan(AiPilotService.INTERVAL.toSeconds());
+
+        jdbc.update("UPDATE ai_bot SET next_decision_at=?", Timestamp.from(clock.instant()));
+        assertThat(pilot.runDue(true).due()).isEqualTo(AiPilotService.RUN_BATCH_SIZE);
+        assertThat(pilot.runDue(true).due()).isEqualTo(5);
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM ai_decision WHERE status='EXECUTED'", Integer.class)).isEqualTo(35);
     }
 
     @Test
@@ -260,6 +292,7 @@ class AiPilotTest extends IntegrationTestBase {
         String persistedBefore = jdbc.queryForObject("SELECT state::text FROM player_state WHERE user_id=?", String.class, bot);
         double storedWood = mapper.readTree(persistedBefore).at("/lands/0/wood").asDouble();
         clock.advance(Duration.ofMinutes(2));
+        jdbc.update("UPDATE ai_bot SET next_decision_at=? WHERE user_id<>?", Timestamp.from(clock.instant().plus(AiPilotService.INTERVAL)), bot);
         jdbc.update("UPDATE ai_bot SET next_decision_at=? WHERE user_id=?", Timestamp.from(clock.instant()), bot);
 
         assertThat(pilot.runDue(false).due()).isEqualTo(1);

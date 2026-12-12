@@ -111,6 +111,7 @@ class AiMultiActionTest extends IntegrationTestBase {
         long group=jdbc.queryForObject("INSERT INTO alliance(name,country_id,leader_id) VALUES ('Donation test',?,?) RETURNING id",Long.class,country,bot);
         jdbc.update("INSERT INTO alliance_member(user_id,alliance_id) VALUES (?,?)",bot,group);
         try {
+            jdbc.update("UPDATE city SET defense_donations=0 WHERE id=?",target);
             alliances.issue(bot,group,new com.fourbanners.server.alliance.AllianceService.Request("DONATE",target,clock.instant().plusSeconds(600),5,clock.instant().plusSeconds(3600)));
             plan=preview(bot);
             donation=java.util.stream.StreamSupport.stream(plan.get("actions").spliterator(),false).filter(a->a.get("kind").asText().equals("DONATE")).findFirst().orElseThrow();
@@ -167,16 +168,16 @@ class AiMultiActionTest extends IntegrationTestBase {
         var state=states.load(bot);state.money=100000;states.save(bot,state);
         var me=economy.project(bot);
         var extra=world.world().cities().stream().filter(c->me.player().countryId().equals(c.countryId())
-                && !c.id().equals(me.lands().getFirst().cityId())).limit(2).toList();
+                && !c.id().equals(me.lands().getFirst().cityId())).limit(3).toList();
         for(var city:extra)economy.establishLand(bot,city.id());
         state=states.load(bot);
         for(var land:state.lands) {land.wood=4000;land.iron=4000;land.food=4000;}
         states.save(bot,state);
         var landIds=economy.project(bot).lands().stream().map(l->l.id()).toList();
-        assertThat(landIds).hasSize(3);
+        assertThat(landIds).hasSize(4);
         for(int round=0;round<4;round++) {
             var currentLands=economy.project(bot).lands();
-            final String expected=currentLands.get(round%currentLands.size()).id();
+            final String expectedFirst=currentLands.get(round%currentLands.size()).id();
             clock.advance(Duration.ofMinutes(30));
             jdbc.update("UPDATE ai_bot SET next_decision_at=? WHERE user_id=?",Timestamp.from(clock.instant()),bot);
             // Preview must leave the persisted development focus unchanged.
@@ -187,9 +188,13 @@ class AiMultiActionTest extends IntegrationTestBase {
             var plan=mapper.readTree(jdbc.queryForObject("SELECT plan::text FROM ai_decision WHERE bot_user_id=? AND status<>'DRY_RUN' ORDER BY id DESC LIMIT 1",String.class,bot));
             var builds=new ArrayList<String>();
             for(var action:plan.get("actions")) if(action.get("kind").asText().equals("BUILD")) builds.add(action.at("/arguments/landId").asText());
-            assertThat(builds).as("Round %s: %s",round,plan).isNotEmpty().containsOnly(expected);
+            assertThat(builds).as("Round %s: %s",round,plan).isNotEmpty();
+            assertThat(builds.getFirst()).isEqualTo(expectedFirst);
+            if (round == 0) {
+                assertThat(builds).containsAll(landIds);
+            }
             assertThat(plan.get("outcomes").findValuesAsText("status")).containsOnly("SUCCEEDED");
-            assertThat(economy.project(bot).jobs().stream().filter(j->"BUILD".equals(j.kind())).map(j->j.landId()).toList()).contains(expected);
+            assertThat(economy.project(bot).jobs().stream().filter(j->"BUILD".equals(j.kind())).map(j->j.landId()).toList()).contains(expectedFirst);
         }
     }
 
@@ -325,10 +330,11 @@ class AiMultiActionTest extends IntegrationTestBase {
         army.targetX = 5; army.targetY = 5;
         jdbc.update("UPDATE army SET state=?::jsonb WHERE id=?::uuid", mapper.writeValueAsString(army), army.id);
         String march = jdbc.queryForObject("SELECT state::text FROM army WHERE id=?::uuid", String.class, army.id);
+        int battlesBefore = jdbc.queryForObject("SELECT count(*) FROM battle", Integer.class);
         jdbc.update("UPDATE ai_bot SET next_decision_at=? WHERE user_id=?", Timestamp.from(clock.instant().minusSeconds(2)), bot);
         pilot.runDue(false);
         assertThat(jdbc.queryForObject("SELECT state::text FROM army WHERE id=?::uuid", String.class, army.id)).isEqualTo(march);
-        assertThat(jdbc.queryForObject("SELECT count(*) FROM battle", Integer.class)).isZero();
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM battle", Integer.class)).isEqualTo(battlesBefore);
     }
 
     @Test
@@ -401,13 +407,13 @@ class AiMultiActionTest extends IntegrationTestBase {
 
     @Test
     void planBoundAndMalformedArgumentsAreRejectedBeforeGameplay() {
-        List<AiPilotService.Action> eleven = new ArrayList<>();
+        List<AiPilotService.Action> tooMany = new ArrayList<>();
         List<AiPilotService.Outcome> outcomes = new ArrayList<>();
-        for (int i = 0; i < 11; i++) {
-            eleven.add(new AiPilotService.Action("RECRUIT", "x", Map.of("cityId", "c")));
+        for (int i = 0; i < AiPilotService.MAX_ACTIONS + 1; i++) {
+            tooMany.add(new AiPilotService.Action("RECRUIT", "x", Map.of("cityId", "c")));
             outcomes.add(new AiPilotService.Outcome(i, "PENDING", null, null));
         }
-        assertThatThrownBy(() -> AiPilotService.validate(new AiPilotService.Plan("too many", eleven, outcomes)))
+        assertThatThrownBy(() -> AiPilotService.validate(new AiPilotService.Plan("too many", tooMany, outcomes)))
                 .isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> AiPilotService.validate(new AiPilotService.Plan("bad",
                 List.of(new AiPilotService.Action("BUILD", "bad", Map.of("landId", "x"))),

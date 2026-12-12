@@ -17,10 +17,16 @@ public class AiScheduler {
         this.gate = gate;
     }
 
-    /** Check every 60 seconds and execute any due bot decisions. */
-    @Scheduled(fixedDelay = 60_000, initialDelay = 30_000, scheduler="aiClock")
+    /** Check every 30 seconds and execute due bot decisions (supports 1,000 bots at 30-minute intervals). */
+    @Scheduled(fixedDelay = 30_000, initialDelay = 15_000, scheduler="aiClock")
     public void runDueBots() {
         gate.run(this::run);
+    }
+
+    /** Periodically prune completed/dry-run AI decisions older than 3 days to bound database growth. */
+    @Scheduled(fixedDelay = 3_600_000, initialDelay = 60_000, scheduler="aiClock")
+    public void cleanupOldDecisions() {
+        gate.run(this::cleanup);
     }
 
     private void run() {
@@ -31,6 +37,17 @@ public class AiScheduler {
             }
         } catch (Exception e) {
             log.warn("AI scheduler pass failed: {}", e.getMessage());
+        }
+    }
+
+    private void cleanup() {
+        try {
+            int deleted = pilot.cleanupOldDecisions();
+            if (deleted > 0) {
+                log.info("AI scheduler pruned {} old ai_decision record(s)", deleted);
+            }
+        } catch (Exception e) {
+            log.warn("AI decision cleanup failed: {}", e.getMessage());
         }
     }
 }

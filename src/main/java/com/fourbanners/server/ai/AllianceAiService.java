@@ -51,7 +51,7 @@ public class AllianceAiService {
         jdbc.execute("SET LOCAL lock_timeout = '500ms'");
         balances.current(); // Match economy/admin lock ordering before the shared army lock.
         armies.lockCommands(); armies.settleArrivals();
-        for(long bot:jdbc.queryForList("SELECT user_id FROM ai_bot WHERE next_alliance_at<=? ORDER BY next_alliance_at,ordinal",Long.class,Timestamp.from(clock.instant()))) {
+        for(long bot:jdbc.queryForList("SELECT user_id FROM ai_bot WHERE next_alliance_at<=? ORDER BY next_alliance_at,ordinal LIMIT 50",Long.class,Timestamp.from(clock.instant()))) {
             String reason=chooseAlliance(bot);
             jdbc.update("UPDATE ai_bot SET next_alliance_at=?,last_alliance_reason=? WHERE user_id=?",
                     Timestamp.from(clock.instant().plus(DECISION_INTERVAL)),reason,bot);

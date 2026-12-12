@@ -13,5 +13,5 @@ public class GameWorkers {
     @Bean public ThreadPoolTaskScheduler battleClock(){return scheduler("battle-clock-");}
     @Bean public ThreadPoolTaskScheduler aiClock(){return scheduler("ai-clock-");}
     @Bean public ThreadPoolTaskScheduler allianceClock(){return scheduler("alliance-clock-");}
-    @Bean(destroyMethod="shutdownNow") public ExecutorService aiWorkers(){return Executors.newFixedThreadPool(4,Thread.ofPlatform().name("ai-player-",0).factory());}
+    @Bean(destroyMethod="shutdownNow") public ExecutorService aiWorkers(){return Executors.newFixedThreadPool(8,Thread.ofPlatform().name("ai-player-",0).factory());}
 }
