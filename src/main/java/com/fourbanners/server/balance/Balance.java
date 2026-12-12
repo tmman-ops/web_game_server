@@ -30,7 +30,8 @@ public record Balance(
         InventionDef invention,
         Map<String, Double> rarityWeights,
         Map<String, LeaderProfile> leaderProfiles,
-        Rules rules) {
+        Rules rules,
+        Combat combat) {
     public static final int SLOTS = 20;
     public static final int TIERS = 4;
     public static final List<String> RARITIES = List.of("S", "A", "B", "C", "D", "E");
@@ -127,10 +128,22 @@ public record Balance(
         }
     }
 
+    public record Combat(List<Double> tierAttack, List<Double> tierHp,
+                         Map<String, Integer> movement, Map<String, Integer> range) {
+        public com.fourbanners.server.battle.BattleEngine.Settings settings() {
+            var s = new com.fourbanners.server.battle.BattleEngine.Settings();
+            s.tierAttack = tierAttack.stream().mapToDouble(Double::doubleValue).toArray();
+            s.tierHp = tierHp.stream().mapToDouble(Double::doubleValue).toArray();
+            s.movement = Map.copyOf(movement);
+            s.range = Map.copyOf(range);
+            return s;
+        }
+    }
+
     public Balance withRules(Rules r) {
         return new Balance(landCost, maxLands, maxLeaders, recruitCost, recruitCooldownSeconds, baseCapacity,
                 warehouseCapacityPerLevel, dailyMoneyByLevel, buildings, units, starter, landDefaults, invention,
-                rarityWeights, leaderProfiles, r);
+                rarityWeights, leaderProfiles, r, combat);
     }
 
     /** Maximum level: production buildings use {@code rules.resourceMaxLevel}, barracks {@code rules.militaryMaxLevel}, others {@code rules.otherMaxLevel}. */
@@ -167,6 +180,22 @@ public record Balance(
 
     /** Throws {@link IllegalStateException} describing the first invalid value. */
     public void validate() {
+        require(combat != null && combat.tierAttack() != null && combat.tierHp() != null
+                && combat.tierAttack().size() == TIERS && combat.tierHp().size() == TIERS,
+                "combat must define attack and health for four tiers");
+        for (int i = 0; i < TIERS; i++) {
+            Double attack = combat.tierAttack().get(i), hp = combat.tierHp().get(i);
+            require(attack != null && Double.isFinite(attack) && attack >= 0 && attack <= 10000, "combat attack must be within 0..10000");
+            require(hp != null && Double.isFinite(hp) && hp >= .01 && hp <= 10000, "combat health must be within 0.01..10000");
+        }
+        require(combat.movement() != null && combat.range() != null
+                && combat.movement().keySet().equals(names(UnitType.values()))
+                && combat.range().keySet().equals(names(UnitType.values())), "combat must define movement and range for each soldier type");
+        for (UnitType type : UnitType.values()) {
+            require(combat.movement().get(type.name()) != null && combat.range().get(type.name()) != null, "combat movement and range missing");
+            range("combat.movement", combat.movement().get(type.name()), 0, 20);
+            range("combat.range", combat.range().get(type.name()), 1, 20);
+        }
         require(rules != null, "rules missing");
         require(Double.isFinite(rules.productionMultiplier()) && rules.productionMultiplier() >= 0
                 && rules.productionMultiplier() <= MAX_MULTIPLIER, "rules.productionMultiplier must be a finite value within 0.." + MAX_MULTIPLIER);

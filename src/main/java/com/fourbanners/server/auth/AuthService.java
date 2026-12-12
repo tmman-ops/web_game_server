@@ -56,10 +56,14 @@ public class AuthService {
 
     /** Creates a non-login bot account. The random credential is discarded and cannot be recovered. */
     public GamePrincipal registerBot(String username) {
+        return registerBot(username, null);
+    }
+
+    public GamePrincipal registerBot(String username, String countryId) {
         if (username == null || !USERNAME.matcher(username).matches()) {
             throw ApiException.badRequest("INVALID_USERNAME", "Bot username must be 3-24 ASCII letters, digits or underscores.");
         }
-        return createPlayer(username, encoder.encode(UUID.randomUUID() + "-" + UUID.randomUUID()), null, true);
+        return createPlayer(username, encoder.encode(UUID.randomUUID() + "-" + UUID.randomUUID()), countryId, true);
     }
 
     private GamePrincipal createPlayer(String username, String hash, String chosenCountry, boolean bot) {

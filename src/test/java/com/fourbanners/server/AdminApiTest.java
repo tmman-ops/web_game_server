@@ -38,6 +38,41 @@ class AdminApiTest extends IntegrationTestBase {
     private long adminId;
     private JsonNode original;
 
+    @org.springframework.beans.factory.annotation.Autowired
+    com.fourbanners.server.battle.BattleService battles;
+    @org.springframework.beans.factory.annotation.Autowired
+    com.fourbanners.server.world.WorldService world;
+
+    @Test
+    void soldierAbilitiesAreValidatedAndSnapshottedForNewBattles() throws Exception {
+        var env=admin.get(PATH).body();
+        ObjectNode edited=original.deepCopy();
+        ((ArrayNode)edited.at("/combat/tierHp")).set(0,DecimalNode.valueOf(BigDecimal.ZERO));
+        assertThat(admin.post(PATH,envelope(env.path("revision").asLong(),edited)).status()).isEqualTo(400);
+        ((ArrayNode)edited.at("/combat/tierHp")).set(0,DecimalNode.valueOf(BigDecimal.valueOf(123)));
+        ((ArrayNode)edited.at("/combat/tierAttack")).set(1,DecimalNode.valueOf(BigDecimal.valueOf(17)));
+        assertThat(admin.post(PATH,envelope(env.path("revision").asLong(),edited)).status()).isEqualTo(200);
+        String city=world.world().cities().stream().filter(c->c.countryId()==null&&!c.battleActive()).findFirst().orElseThrow().id();
+        String country=admin.get("/api/me").body().at("/player/countryId").asText();
+        var army=BattleEngineTest.army(java.util.UUID.randomUUID().toString(),country,9,1,500);
+        army.cityId=city;army.ownerId=""+adminId;army.leaderId=java.util.UUID.randomUUID().toString();
+        jdbc.update("INSERT INTO army(id,user_id,leader_id,city_id,state) VALUES (?::uuid,?,?,?,?::jsonb)",
+                army.id,adminId,army.leaderId,city,new com.fasterxml.jackson.databind.ObjectMapper().findAndRegisterModules().writeValueAsString(army));
+        try {
+            battles.startIfNeeded(city);
+            assertThat(battles.latest(city).state().settings.tierHp[0]).isEqualTo(123);
+            assertThat(battles.latest(city).state().settings.tierAttack[1]).isEqualTo(17);
+            var published=admin.get(PATH).body();
+            assertThat(published.at("/balance/combat/tierHp/0").asDouble()).isEqualTo(123);
+            assertThat(published.at("/balance/combat/tierAttack/1").asDouble()).isEqualTo(17);
+            assertThat(admin.post(PATH,envelope(published.path("revision").asLong(),original)).status()).isEqualTo(200);
+            assertThat(battles.latest(city).state().settings.tierHp[0]).isEqualTo(123);
+        } finally {
+            jdbc.update("DELETE FROM battle WHERE city_id=?",city);
+            jdbc.update("DELETE FROM army WHERE id=?::uuid",army.id);
+        }
+    }
+
     @BeforeEach
     void promoteAdmin() {
         admin = player("admin");

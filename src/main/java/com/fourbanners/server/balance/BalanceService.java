@@ -326,6 +326,7 @@ public class BalanceService {
      */
     private static void upgradeMissing(ObjectNode o) {
         Balance defaults = bundled();
+        if (!o.has("combat")) o.set("combat", STRICT.valueToTree(defaults.combat()));
         if (!o.has("landDefaults")) {
             o.set("landDefaults", STRICT.valueToTree(defaults.landDefaults()));
             // The old starter included the resource buildings and stockpiles. They now belong

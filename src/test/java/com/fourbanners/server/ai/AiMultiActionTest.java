@@ -219,6 +219,57 @@ class AiMultiActionTest extends IntegrationTestBase {
     }
 
     @Test
+    void recruitsBeyondFiveWithoutAllianceOnlyWhenReservesSupportExpansion() throws Exception {
+        pilot.initializePopulation(1);
+        long bot=jdbc.queryForObject("SELECT user_id FROM ai_bot WHERE ordinal=1",Long.class);
+        jdbc.update("UPDATE ai_bot SET personality='VANGUARD' WHERE user_id=?",bot);
+        for(int i=0;i<5;i++) {
+            var state=states.load(bot);
+            state.money=100000;
+            state.recruitAvailableAt=null;
+            states.save(bot,state);
+            economy.recruit(bot,state.lands.getFirst().cityId);
+            state=states.load(bot);
+            var land=state.lands.getFirst();
+            land.food=10000;
+            land.soldiers.clear();
+            land.soldiers.add(new com.fourbanners.server.economy.PlayerState.SoldierStack("INFANTRY",1,500));
+            var leader=state.leaders.getLast();
+            leader.leadership=50;
+            states.save(bot,state);
+            armies.form(bot,new com.fourbanners.server.world.CityArmyService.Formation(land.id,leader.id,"INFANTRY",
+                    com.fourbanners.server.world.CityArmy.distribute(1,500),75L,i,10));
+        }
+        assertThat(alliances.membership(bot)).isNull();
+        var state=states.load(bot);
+        state.recruitAvailableAt=null;
+        state.money=balances.current().recruitCost()*2;
+        var land=state.lands.getFirst();
+        land.buildings.clear();land.food=75;land.wood=land.iron=0;
+        land.soldiers.clear();
+        land.soldiers.add(new com.fourbanners.server.economy.PlayerState.SoldierStack("INFANTRY",1,499));
+        states.save(bot,state);
+        assertThat(preview(bot).path("actions").findValuesAsText("kind")).doesNotContain("RECRUIT");
+        land.soldiers.clear();
+        land.soldiers.add(new com.fourbanners.server.economy.PlayerState.SoldierStack("INFANTRY",1,500));
+        land.food=74;
+        states.save(bot,state);
+        assertThat(preview(bot).path("actions").findValuesAsText("kind")).doesNotContain("RECRUIT");
+        land.food=75;
+        states.save(bot,state);
+        assertThat(preview(bot).path("actions").findValuesAsText("kind")).contains("RECRUIT");
+        jdbc.update("UPDATE ai_bot SET personality='GUARDIAN' WHERE user_id=?",bot);
+        assertThat(preview(bot).path("actions").findValuesAsText("kind")).doesNotContain("RECRUIT");
+        clock.advance(Duration.ofSeconds(1));
+        jdbc.update("UPDATE ai_bot SET personality='VANGUARD',next_decision_at=? WHERE user_id=?",Timestamp.from(clock.instant()),bot);
+        pilot.runDue(true);
+        assertThat(economy.project(bot).leaders()).hasSize(6);
+        state=states.load(bot);state.recruitAvailableAt=null;state.money=100000;
+        states.save(bot,state);
+        assertThat(preview(bot).path("actions").findValuesAsText("kind")).doesNotContain("RECRUIT");
+    }
+
+    @Test
     void resuppliesExistingArmiesFromLocalFoodWithoutChangingTheirSoldiers() throws Exception {
         pilot.initializePopulation(1);
         long bot=jdbc.queryForObject("SELECT user_id FROM ai_bot WHERE ordinal=1",Long.class);

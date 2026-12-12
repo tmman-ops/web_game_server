@@ -162,6 +162,7 @@ public class AllianceAiService {
         if(force.isEmpty())return "Wait: no idle AI armies available.";
         var map=world.world();
         var movements=armies.publicMovements();
+        var combat=balances.current().combat().settings();
         // Reinforce publicly threatened friendly cities before expanding against neutrals.
         var threatened=map.cities().stream().filter(c->g.countryId().equals(c.countryId()) && (c.battleActive()
                 || movements.stream().anyMatch(a->c.id().equals(a.destinationCityId)&&!g.countryId().equals(a.countryId))))
@@ -172,11 +173,11 @@ public class AllianceAiService {
                     var defenders=armies.visibleAt(c.id());
                     double available=force.stream().filter(a->map.cities().stream().noneMatch(source->source.id().equals(a.cityId)&&source.battleActive())&&!path(map,a.cityId,c.id(),g.countryId()).isEmpty())
                             .filter(a->{long count=a.slots.stream().mapToLong(CityArmy.Slot::count).sum();return count>=MIN_SOLDIERS&&a.food>=requiredFood(a,force.size()+defenders.size());})
-                            .mapToDouble(a->effective(a,defenders)).sum();
-                    return available>=defendingStrength(defenders,defenses.status(c.id()))*1.3;
+                            .mapToDouble(a->effective(a,defenders,combat)).sum();
+                    return available>=defendingStrength(defenders,defenses.status(c.id()),combat)*1.3;
                 })
                 .sorted(Comparator.comparingDouble(WorldService.CityDto::multiplier).reversed()
-                        .thenComparingDouble(c->armies.visibleAt(c.id()).stream().mapToDouble(AllianceAiService::strength).sum()))
+                        .thenComparingDouble(c->armies.visibleAt(c.id()).stream().mapToDouble(a->strength(a,combat)).sum()))
                 .findFirst().orElse(null));
         if(target==null)return "Wait: no reachable objective.";
         int maxSeconds=force.stream().mapToInt(a->{var p=path(map,a.cityId,target.id(),g.countryId());return p.isEmpty()?0:(p.size()-1)*(travel(a)+10);}).max().orElse(0);
@@ -188,7 +189,8 @@ public class AllianceAiService {
         jdbc.update("UPDATE alliance_assignment a SET status='FAILED',reason='Army no longer exists.' WHERE a.order_id=? AND a.status IN ('PLANNED','MOVING','ARRIVED') AND NOT EXISTS(SELECT 1 FROM army WHERE id=a.army_id)",o.id());
         var map=world.world();
         List<CityArmy> enemies=armies.visibleAt(o.cityId()).stream().filter(a->!g.countryId().equals(a.countryId)).toList();
-        double enemy=defendingStrength(enemies,defenses.status(o.cityId()));
+        var combat=balances.current().combat().settings();
+        double enemy=defendingStrength(enemies,defenses.status(o.cityId()),combat);
         // Visible incoming hostile armies contribute uncertainty; counts are not inferred from private state.
         boolean incoming=armies.publicMovements().stream().anyMatch(a->o.cityId().equals(a.destinationCityId)&&!g.countryId().equals(a.countryId));
         Map<Long,List<Candidate>> chosen=new LinkedHashMap<>();Map<Long,Integer> totals=new HashMap<>();
@@ -212,17 +214,17 @@ public class AllianceAiService {
                         +(personality.cooperation-1)*10-(personality.caution-1)*30;
                 if(score>=60)eligible.add(new Candidate(a,route,score));
             }
-            eligible.sort(Comparator.comparingDouble((Candidate c)->strength(c.army())).reversed());
+            eligible.sort(Comparator.comparingDouble((Candidate c)->strength(c.army(),combat)).reversed());
             int already=jdbc.queryForObject("SELECT count(*) FROM alliance_assignment WHERE order_id=? AND user_id=? AND status IN ('PLANNED','MOVING','ARRIVED')",Integer.class,o.id(),bot);
             chosen.put(bot,eligible.stream().limit(Math.max(0,quota-already)).toList());
         }
         int participants=enemies.size()+chosen.values().stream().mapToInt(List::size).sum()
                 +jdbc.queryForObject("SELECT count(*) FROM alliance_assignment WHERE order_id=? AND status IN ('PLANNED','MOVING','ARRIVED')",Integer.class,o.id());
         chosen.replaceAll((bot,candidates)->candidates.stream().filter(c->c.army().food>=requiredFood(c.army(),participants)).toList());
-        double contribution=chosen.values().stream().flatMap(List::stream).mapToDouble(c->effective(c.army(),enemies)).sum();
+        double contribution=chosen.values().stream().flatMap(List::stream).mapToDouble(c->effective(c.army(),enemies,combat)).sum();
         // Count existing commitments, so a later review never treats allies already on the road as absent.
         for(long bot:bots(g.id()))for(CityArmy a:armies.projectedOwn(bot))
-            if(jdbc.queryForObject("SELECT count(*) FROM alliance_assignment WHERE order_id=? AND army_id=?::uuid AND status IN ('PLANNED','MOVING','ARRIVED')",Integer.class,o.id(),a.id)>0)contribution+=effective(a,enemies);
+            if(jdbc.queryForObject("SELECT count(*) FROM alliance_assignment WHERE order_id=? AND army_id=?::uuid AND status IN ('PLANNED','MOVING','ARRIVED')",Integer.class,o.id(),a.id)>0)contribution+=effective(a,enemies,combat);
         boolean safe=!o.kind().equals("ATTACK") || contribution>=enemy*(world.city(o.cityId()).countryId()==null?1.3:1.6)*(incoming?1.25:1);
         if(!safe)jdbc.update("UPDATE alliance_assignment SET status='CANCELLED',reason='Visible defenders now outweigh the coalition.' WHERE order_id=? AND status='PLANNED'",o.id());
         for(var entry:chosen.entrySet()) {
@@ -279,18 +281,17 @@ public class AllianceAiService {
         if(!previous.containsKey(to))return List.of();
         List<String> route=new ArrayList<>();for(String p=to;p!=null;p=previous.get(p))route.add(p);Collections.reverse(route);return route;
     }
-    static double strength(CityArmy a) {
-        var combat=new com.fourbanners.server.battle.BattleEngine.Settings();
+    static double strength(CityArmy a,com.fourbanners.server.battle.BattleEngine.Settings combat) {
         return a.slots.stream().mapToDouble(s->s.count()*Math.sqrt(combat.tierAttack[s.tier()-1]*combat.tierHp[s.tier()-1])*Math.max(.2,a.attack/combat.attackBaseline)).sum();
     }
-    static double defendingStrength(List<CityArmy> armies,CityDefenseService.Status defense) {
-        return armies.stream().mapToDouble(AllianceAiService::strength).sum()
+    static double defendingStrength(List<CityArmy> armies,CityDefenseService.Status defense,com.fourbanners.server.battle.BattleEngine.Settings combat) {
+        return armies.stream().mapToDouble(a->strength(a,combat)).sum()
                 *Math.sqrt((1+defense.attackPercent()/100.0)*(1+defense.defensePercent()/100.0));
     }
-    static double effective(CityArmy a,List<CityArmy> enemies) {
-        String dominant=enemies.stream().max(Comparator.comparingDouble(AllianceAiService::strength)).map(v->v.type).orElse("");
+    static double effective(CityArmy a,List<CityArmy> enemies,com.fourbanners.server.battle.BattleEngine.Settings combat) {
+        String dominant=enemies.stream().max(Comparator.comparingDouble(v->strength(v,combat))).map(v->v.type).orElse("");
         boolean counter=(a.type.equals("INFANTRY")&&dominant.equals("ARCHER"))||(a.type.equals("ARCHER")&&dominant.equals("CAVALRY"))||(a.type.equals("CAVALRY")&&dominant.equals("INFANTRY"));
-        return strength(a)*(counter?1+new com.fourbanners.server.battle.BattleEngine.Settings().counterBonus:1);
+        return strength(a,combat)*(counter?1+combat.counterBonus:1);
     }
     private String json(Object value){try{return mapper.writeValueAsString(value);}catch(Exception e){throw new IllegalStateException(e);}}
 }

@@ -88,7 +88,7 @@ public class BattleService {
                 participants.add(a);
             } else settlement.returnHome(a);
         }
-        var settings = new BattleEngine.Settings(); settings.defenderCountryId=defender;
+        var settings = balances.current().combat().settings(); settings.defenderCountryId=defender;
         settings.cityDefenseLevel=defenses.status(cityId).level();
         c.state=BattleEngine.create(participants,settings);
         c.roster=copyArmies(c.state.armies); c.visible=copyArmies(c.state.armies);

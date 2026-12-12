@@ -102,7 +102,13 @@ class AiPilotTest extends IntegrationTestBase {
         assertThat(admin.post(endpoint,java.util.Map.of("targetCount",0)).status()).isEqualTo(400);
         assertThat(admin.post(endpoint,java.util.Map.of("targetCount",51)).status()).isEqualTo(400);
         assertThat(admin.post(endpoint,java.util.Map.of("targetCount",1001)).status()).isEqualTo(400);
-        assertThat(admin.post(endpoint,java.util.Map.of("targetCount",7)).body().path("bots").asInt()).isEqualTo(7);
+        assertThat(admin.post(endpoint,java.util.Map.of("targetCount",7,"countryId","missing-country")).status()).isEqualTo(400);
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM ai_bot",Integer.class)).isZero();
+        String country=admin.get("/api/me").body().at("/player/countryId").asText();
+        assertThat(admin.post(endpoint,java.util.Map.of("targetCount",7,"countryId",country)).body().path("bots").asInt()).isEqualTo(7);
+        assertThat(jdbc.queryForList("SELECT p.country_id FROM player_state p JOIN ai_bot b ON b.user_id=p.user_id",String.class))
+                .hasSize(7).containsOnly(country);
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM player_state p JOIN ai_bot b ON b.user_id=p.user_id JOIN city c ON c.id=p.home_city_id WHERE c.country_id=?",Integer.class,country)).isEqualTo(7);
         try(var pool=java.util.concurrent.Executors.newFixedThreadPool(2)) {
             var first=pool.submit(()->pilot.initializePopulation(10));
             var second=pool.submit(()->pilot.initializePopulation(10));

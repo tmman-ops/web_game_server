@@ -14,7 +14,7 @@ import com.fourbanners.server.auth.GamePrincipal;
 @RestController
 public class AiAdminController {
     public record RunRequest(boolean execute) { }
-    public record PopulationRequest(int targetCount) { }
+    public record PopulationRequest(int targetCount, String countryId) { }
     private final AdminAccess access;
     private final AiPilotService pilot;
 
@@ -37,7 +37,7 @@ public class AiAdminController {
     @PostMapping("/api/admin/ai/population")
     AiPilotService.InitResult population(@AuthenticationPrincipal GamePrincipal p, @RequestBody PopulationRequest request) {
         requireAdmin(p);
-        return pilot.initializePopulation(request.targetCount());
+        return pilot.initializePopulation(request.targetCount(), request.countryId());
     }
 
     private void requireAdmin(GamePrincipal p) {

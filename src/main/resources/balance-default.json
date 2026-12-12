@@ -2,6 +2,12 @@
   "landCost": 1000,
   "maxLands": 15,
   "maxLeaders": 20,
+  "combat": {
+    "tierAttack": [4, 6, 9, 13],
+    "tierHp": [40, 56, 76, 100],
+    "movement": { "INFANTRY": 3, "CAVALRY": 6, "ARCHER": 3 },
+    "range": { "INFANTRY": 1, "CAVALRY": 1, "ARCHER": 2 }
+  },
   "recruitCost": 800,
   "recruitCooldownSeconds": 1800,
   "baseCapacity": 2000,

@@ -95,6 +95,11 @@ public class AiPilotService {
     /** Grow the managed population without replacing existing players or their deadlines. */
     @Transactional
     public InitResult initializePopulation(int targetCount) {
+        return initializePopulation(targetCount, null);
+    }
+
+    @Transactional
+    public InitResult initializePopulation(int targetCount, String countryId) {
         if(targetCount<1 || targetCount>1000)throw ApiException.badRequest("INVALID_POPULATION","Choose a total population from 1 to 1000.");
         jdbc.queryForObject("SELECT pg_advisory_xact_lock(?)::text", String.class, 0x4149424FL); // AIBO
         Integer count = jdbc.queryForObject("SELECT count(*) FROM ai_bot", Integer.class);
@@ -104,7 +109,7 @@ public class AiPilotService {
         if(targetCount-count>50)throw ApiException.badRequest("BATCH_TOO_LARGE","Add at most 50 AI players per request.");
         Instant base = clock.instant();
         for (int i = count+1; i <= targetCount; i++) {
-            GamePrincipal p = auth.registerBot("FourBannersAI" + String.format("%02d", i));
+            GamePrincipal p = auth.registerBot("FourBannersAI" + String.format("%02d", i), countryId);
             jdbc.update("INSERT INTO ai_bot(user_id, ordinal, next_decision_at) VALUES (?, ?, ?)",
                     p.userId(), i, Timestamp.from(base.plus(STAGGER.multipliedBy(i - count - 1L))));
             jdbc.update("UPDATE game_user SET username=(SELECT ai_chinese_name(country_id,?) FROM player_state WHERE user_id=?) WHERE id=?",i,p.userId(),p.userId());
@@ -277,11 +282,19 @@ public class AiPilotService {
             deploying++;
         }
 
-        boolean needsLeader=state.leaders().isEmpty() || (s.allianceId()!=null && state.leaders().size()<Math.min(5,balances.current().maxLeaders())
-                && state.leaders().stream().allMatch(l->s.ownArmies().stream().anyMatch(a->l.id().equals(a.leaderId))));
+        // Expand only when a new leader can command a supplied army; cautious personalities
+        // retain a larger money reserve. The first leader still bootstraps a new player.
+        double recruitmentFood = AllianceAiService.MIN_SOLDIERS * AllianceAiService.TARGET_FOOD_ROUNDS
+                * new com.fourbanners.server.battle.BattleEngine.Settings().foodPerSoldier;
+        boolean readyForLeader = land.soldiers().stream().anyMatch(v -> v.count() >= AllianceAiService.MIN_SOLDIERS)
+                && food >= recruitmentFood
+                && money >= Math.ceil(balances.current().recruitCost() * (1 + personality.caution));
+        boolean needsLeader=state.leaders().size()<balances.current().maxLeaders()
+                && (state.leaders().isEmpty() || (readyForLeader
+                && state.leaders().stream().allMatch(l->s.ownArmies().stream().anyMatch(a->l.id().equals(a.leaderId)))));
         if (actions.size() < MAX_ACTIONS && needsLeader && state.recruitAvailableAt() == null
                 && money >= balances.current().recruitCost()) {
-            actions.add(new Action("RECRUIT", reasonPrefix + "Need a leader before acting.", Map.of("cityId", land.cityId())));
+            actions.add(new Action("RECRUIT", reasonPrefix + "Recruit a leader for available soldiers while retaining an economy budget.", Map.of("cityId", land.cityId())));
             money -= balances.current().recruitCost();
         }
 
@@ -479,9 +492,10 @@ public class AiPilotService {
         for(var target:neighbours.stream().sorted(java.util.Comparator.comparingDouble(WorldService.CityDto::multiplier).reversed()).toList()) if(target.countryId()==null&&!target.battleActive()) {
             var defenders=armies.visibleAt(target.id());
             if (army.food < AllianceAiService.requiredFood(army, defenders.size()+1)) continue;
-            double enemy=AllianceAiService.defendingStrength(defenders,defenses.status(target.id()));
+            var combat=balances.current().combat().settings();
+            double enemy=AllianceAiService.defendingStrength(defenders,defenses.status(target.id()),combat);
             boolean contested=s.publicMovements().stream().anyMatch(m->target.id().equals(m.destinationCityId())&&!country.equals(m.countryId()));
-            if(!contested && AllianceAiService.effective(army,defenders)>=enemy*1.3*personality.caution)
+            if(!contested && AllianceAiService.effective(army,defenders,combat)>=enemy*1.3*personality.caution)
                 return new Action("ATTACK","Independent attack: sufficient strength and food against a visible neutral garrison.",Map.of("armyId",army.id,"targetCity",target.id()));
         }
         return null;
