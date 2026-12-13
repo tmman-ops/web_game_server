@@ -363,8 +363,10 @@ class AllianceTest {
         assertThat(armies.projectedOwn(user).stream().filter(a->a.id.equals(human.id)).findFirst().orElseThrow().cityId).isEqualTo(home);
         assertThat(armies.projectedOwn(user).getFirst().arrivesAt).isNull();
     }
-    @Test void largeBattleRequiresTwentyRoundsOfFoodBeforeCommitting() throws Exception {
+    @Test void largeBattleRequiresFifteenRoundsOfFoodBeforeCommitting() throws Exception {
         long member=bot();var force=army(member,"INFANTRY",1000);
+        force.food=120; // 12 rounds: enough for normal battles (10), below large-battle threshold (15)
+        jdbc.update("UPDATE army SET state=?::jsonb WHERE id=?::uuid",mapper.writeValueAsString(force),force.id);
         var guards=new ArrayList<CityArmy>();
         for(int i=0;i<39;i++) {
             var guard=BattleEngineTest.army("large-"+i,"neutral",12,1,1);guard.cityId=target;guards.add(guard);
@@ -372,7 +374,7 @@ class AllianceTest {
         jdbc.update("UPDATE city_garrison SET armies=?::jsonb WHERE city_id=?",mapper.writeValueAsString(guards),target);
         order("ATTACK",target);ai.tick();
         assertThat(alliances.detail(user,group).assignments()).isEmpty();
-        force.food=200;
+        force.food=150;
         jdbc.update("UPDATE army SET state=?::jsonb WHERE id=?::uuid",mapper.writeValueAsString(force),force.id);
         clock.advance(Duration.ofSeconds(30));ai.tick();
         assertThat(alliances.detail(user,group).assignments()).hasSize(1);
@@ -424,5 +426,32 @@ class AllianceTest {
         assertThat(alliances.latest(group).kind()).isEqualTo("ATTACK");
         assertThat(world.city(alliances.latest(group).cityId()).countryId()).isNull();
         assertThat(client.post("/api/alliances/"+group+"/cancel",Map.of()).code()).isEqualTo("LEADER_ONLY");
+    }
+
+    @Test void largeAllianceWithFifteenRoundArmiesAttacksTriangleCityAtHighPriority() throws Exception {
+        long leader = bot();
+        for (int i = 0; i < 30; i++) army(leader, "INFANTRY", 600); // 15 rounds of food each; 30 + 11 defenders = 41 >= 40
+        alliances.transfer(user, group, leader);
+        double oldMult = world.city(target).multiplier();
+        var guards = new ArrayList<CityArmy>();
+        for (int i = 0; i < 11; i++) {
+            var g = BattleEngineTest.army("tri-guard-" + i, "neutral", 12, 2, 100, 100, 100, 100, 100);
+            g.cityId = target;
+            guards.add(g);
+        }
+        try {
+            jdbc.update("UPDATE city SET country_id=null, multiplier=1.5 WHERE id=?", target);
+            jdbc.update("INSERT INTO city_garrison(city_id,armies) VALUES (?,?::jsonb) ON CONFLICT(city_id) DO UPDATE SET armies=EXCLUDED.armies",
+                    target, mapper.writeValueAsString(guards));
+            ai.tick();
+            var latest = alliances.latest(group);
+            assertThat(latest).isNotNull();
+            assertThat(latest.status()).isEqualTo("ACTIVE");
+            assertThat(latest.kind()).isEqualTo("ATTACK");
+            assertThat(latest.priority()).isEqualTo(5);
+            assertThat(alliances.detail(user, group).assignments()).isNotEmpty();
+        } finally {
+            jdbc.update("UPDATE city SET multiplier=? WHERE id=?", oldMult, target);
+        }
     }
 }

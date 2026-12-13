@@ -287,7 +287,24 @@ public class AiPilotService {
             }
             // Do not abandon a city with visible incoming hostiles for a solo expedition.
             if (threatened(s,source)) continue;
-            if (army.food < AllianceAiService.requiredFood(army, 1)) continue;
+            if (army.food < AllianceAiService.requiredFood(army, 1)) {
+                if (supplyLand == null) {
+                    long needed = (long)Math.ceil(desiredFood - army.food);
+                    Set<String> supplyCities = new HashSet<>();
+                    for (var l : state.lands()) {
+                        if (!l.id().equals(skipLandId) && supplyBudgets.getOrDefault(l.id(), 0L) >= needed) {
+                            supplyCities.add(l.cityId());
+                        }
+                    }
+                    String nextHop = nextHopToCities(s.publicWorld(), army.cityId, state.player().countryId(), supplyCities);
+                    if (nextHop != null) {
+                        actions.add(new Action("MARCH", "Return toward a friendly land to resupply food.",
+                                Map.of("armyId", army.id, "targetCity", nextHop, "resupplyReturn", true)));
+                        deploying++;
+                    }
+                }
+                continue;
+            }
             var independent=independentAction(s,army,personality);
             if(independent!=null) { actions.add(independent); deploying++; continue; }
             // Alliance members keep unused reserves nearby rather than randomly roaming.
@@ -542,6 +559,33 @@ public class AiPilotService {
         return city.battleActive() || s.publicMovements().stream().anyMatch(m->city.id().equals(m.destinationCityId()) && !s.privateState().player().countryId().equals(m.countryId()));
     }
 
+    /** First peaceful friendly hop toward the nearest target city, or null if none is reachable. */
+    private String nextHopToCities(WorldService.WorldDto map, String fromCity, String country, Set<String> targetCities) {
+        if (targetCities.isEmpty() || targetCities.contains(fromCity)) return null;
+        Set<String> friendly = new HashSet<>();
+        map.cities().stream().filter(c -> country.equals(c.countryId()) && !c.battleActive()).forEach(c -> friendly.add(c.id()));
+        Map<String, String> previous = new java.util.HashMap<>();
+        java.util.ArrayDeque<String> queue = new java.util.ArrayDeque<>();
+        queue.add(fromCity);
+        previous.put(fromCity, null);
+        String reached = null;
+        while (!queue.isEmpty()) {
+            String current = queue.remove();
+            if (!current.equals(fromCity) && targetCities.contains(current)) { reached = current; break; }
+            for (var r : map.routes()) {
+                String next = r.from().equals(current) ? r.to() : r.to().equals(current) ? r.from() : null;
+                if (next != null && friendly.contains(next) && !previous.containsKey(next)) {
+                    previous.put(next, current);
+                    queue.add(next);
+                }
+            }
+        }
+        if (reached == null) return null;
+        String hop = reached;
+        while (previous.get(hop) != null && !previous.get(hop).equals(fromCity)) hop = previous.get(hop);
+        return hop;
+    }
+
     private Action independentAction(Snapshot s,CityArmy army,AiPersonality personality) {
         long count=army.slots.stream().mapToLong(CityArmy.Slot::count).sum();
         double food=AllianceAiService.requiredFood(army, 1);
@@ -700,7 +744,12 @@ public class AiPilotService {
                     Integer.class,string(a,"armyId"),Timestamp.from(clock.instant()))>0)
                 throw ApiException.conflict("ARMY_COMMITTED","Army is committed to an active alliance order.");
             var army=armies.projectedOwn(userId).stream().filter(v->v.id.equals(string(a,"armyId"))).findFirst().orElseThrow();
-            if(army.food<AllianceAiService.requiredFood(army,armies.visibleAt(string(a,"targetCity")).size()+1))
+            String targetCity = string(a, "targetCity");
+            var dest = world.city(targetCity);
+            boolean friendlyResupplyReturn = action.kind().equals("MARCH")
+                    && Boolean.TRUE.equals(a.get("resupplyReturn"))
+                    && dest != null && army.countryId.equals(dest.countryId()) && !dest.battleActive();
+            if(!friendlyResupplyReturn && army.food<AllianceAiService.requiredFood(army,armies.visibleAt(targetCity).size()+1))
                 throw ApiException.conflict("INSUFFICIENT_RESOURCES","Resupply before departure.");
         }
         switch (action.kind()) {

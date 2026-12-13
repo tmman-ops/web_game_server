@@ -300,6 +300,45 @@ class AiMultiActionTest extends IntegrationTestBase {
     }
 
     @Test
+    void hungryArmyAwayFromHomeMarchesBackToFriendlyLandToResupply() throws Exception {
+        pilot.initializePopulation(1);
+        long bot = jdbc.queryForObject("SELECT user_id FROM ai_bot WHERE ordinal=1", Long.class);
+        var state = states.load(bot);
+        var land = state.lands.getFirst();
+        String homeCity = land.cityId;
+        String country = economy.project(bot).player().countryId();
+        String neighbor = world.world().routes().stream()
+                .map(r -> r.from().equals(homeCity) ? r.to() : r.to().equals(homeCity) ? r.from() : null)
+                .filter(java.util.Objects::nonNull)
+                .filter(id -> country.equals(world.city(id).countryId()) && !world.city(id).battleActive())
+                .findFirst().orElseThrow();
+        state.money = 0; land.food = 1000; land.wood = land.iron = 0;
+        land.buildings.clear();
+        states.save(bot, state);
+        var army = new com.fourbanners.server.world.CityArmy();
+        army.id = java.util.UUID.randomUUID().toString();
+        army.leaderId = "hungry-leader";
+        army.ownerId = "" + bot;
+        army.cityId = neighbor;
+        army.countryId = country;
+        army.type = "INFANTRY";
+        army.attack = 100;
+        army.food = 10; // below 10 rounds (50 food for 500 soldiers)
+        army.slots = com.fourbanners.server.world.CityArmy.distribute(1, 500);
+        jdbc.update("INSERT INTO army(id,user_id,leader_id,city_id,state) VALUES (?::uuid,?,?,?,?::jsonb)",
+                army.id, bot, army.leaderId, neighbor, mapper.writeValueAsString(army));
+
+        clock.advance(Duration.ofSeconds(1));
+        jdbc.update("UPDATE ai_bot SET next_decision_at=? WHERE user_id=?", Timestamp.from(clock.instant()), bot);
+        pilot.runDue(true);
+
+        var updated = armies.projectedOwn(bot).stream().filter(a -> a.id.equals(army.id)).findFirst().orElseThrow();
+        assertThat(updated.destinationCityId).isEqualTo(homeCity);
+        assertThat(jdbc.queryForObject("SELECT status FROM ai_decision WHERE bot_user_id=? ORDER BY id DESC LIMIT 1",
+                String.class, bot)).isEqualTo("EXECUTED");
+    }
+
+    @Test
     void formationUsesActualReserveAndDryRunDoesNotSettleMarches() throws Exception {
         pilot.initializeExactlyTen();
         long bot = jdbc.queryForObject("SELECT user_id FROM ai_bot WHERE ordinal=1", Long.class);

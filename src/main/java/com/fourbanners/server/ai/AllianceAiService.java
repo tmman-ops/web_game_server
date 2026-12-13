@@ -21,7 +21,7 @@ public class AllianceAiService {
     public static final int MIN_SOLDIERS = 500;
     public static final int TARGET_FOOD_ROUNDS = 15;
     static double requiredFood(CityArmy army, int participatingArmies) {
-        return foodPerRound(army) * (participatingArmies >= 40 ? 20 : 10);
+        return foodPerRound(army) * (participatingArmies >= 40 ? TARGET_FOOD_ROUNDS : 10);
     }
     static double targetFood(CityArmy army, int participatingArmies) {
         return foodPerRound(army) * (participatingArmies >= 40 ? 25 : TARGET_FOOD_ROUNDS);
@@ -181,7 +181,8 @@ public class AllianceAiService {
                 .findFirst().orElse(null));
         if(target==null)return "Wait: no reachable objective.";
         int maxSeconds=force.stream().mapToInt(a->{var p=path(map,a.cityId,target.id(),g.countryId());return p.isEmpty()?0:(p.size()-1)*(travel(a)+10);}).max().orElse(0);
-        alliances.issue(g.leaderId(),g.id(),new AllianceService.Request(threatened.isPresent()?"DEFEND":"ATTACK",target.id(),clock.instant().plusSeconds(Math.max(120,maxSeconds+60)),threatened.isPresent()?5:3));
+        int priority=threatened.isPresent()?5:target.multiplier()>=1.5?5:4;
+        alliances.issue(g.leaderId(),g.id(),new AllianceService.Request(threatened.isPresent()?"DEFEND":"ATTACK",target.id(),clock.instant().plusSeconds(Math.max(120,maxSeconds+60)),priority));
         return threatened.isPresent()?"Issued a defensive objective.":"Issued a neutral-city attack objective.";
     }
     private record Candidate(CityArmy army,List<String> route,double score) { }
@@ -232,7 +233,7 @@ public class AllianceAiService {
             if(safe)for(Candidate c:entry.getValue())jdbc.update("INSERT INTO alliance_assignment(order_id,user_id,army_id,route) VALUES (?,?,?::uuid,?::jsonb) ON CONFLICT DO NOTHING",o.id(),bot,c.army().id,json(c.route()));
             int committed=jdbc.queryForObject("SELECT count(*) FROM alliance_assignment WHERE order_id=? AND user_id=? AND status IN ('PLANNED','MOVING','ARRIVED')",Integer.class,o.id(),bot);
             String status=committed==0?"DECLINED":committed<totals.get(bot)?"PARTIAL":"ACCEPTED";
-            String reason=!safe?"Visible defenders outweigh the coalition; continue training and production.":committed==0?"No idle army with 500 soldiers, sufficient food (10 rounds; 20 for large battles) and a reachable deadline.":status.equals("PARTIAL")?"Contribute ready armies; retain reserves or unavailable armies.":"Ready armies committed to the shared objective.";
+            String reason=!safe?"Visible defenders outweigh the coalition; continue training and production.":committed==0?"No idle army with 500 soldiers, sufficient food (10 rounds; 15 for large battles) and a reachable deadline.":status.equals("PARTIAL")?"Contribute ready armies; retain reserves or unavailable armies.":"Ready armies committed to the shared objective.";
             double score=entry.getValue().stream().mapToDouble(Candidate::score).average().orElse(0);
             jdbc.update("INSERT INTO alliance_response(order_id,user_id,status,reason,committed,available,score) VALUES (?,?,?,?,?,?,?) ON CONFLICT(order_id,user_id) DO UPDATE SET status=EXCLUDED.status,reason=EXCLUDED.reason,committed=EXCLUDED.committed,available=EXCLUDED.available,score=EXCLUDED.score",o.id(),bot,status,reason,committed,totals.get(bot),score);
         }
