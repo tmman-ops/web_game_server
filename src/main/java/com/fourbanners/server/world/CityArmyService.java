@@ -128,14 +128,113 @@ public class CityArmyService {
         Balance b=balances.current();
         if(departure.isBefore(clock.instant().minusSeconds(3)) || departure.isAfter(clock.instant()))
             throw ApiException.conflict("DEADLINE_MISSED","The coordinated departure is not due or was missed.");
-        mutate(userId,id,a->{
+        mutateOnly(userId,id,a->{
             requireAdmission(targetCity,a.countryId);
-            if(world.world().routes().stream().noneMatch(r->(r.from().equals(a.cityId)&&r.to().equals(targetCity))||(r.to().equals(a.cityId)&&r.from().equals(targetCity))))
+            if(world.routes().stream().noneMatch(r->(r.from().equals(a.cityId)&&r.to().equals(targetCity))||(r.to().equals(a.cityId)&&r.from().equals(targetCity))))
                 throw ApiException.badRequest("NO_ROUTE","Choose a connected city.");
-            Gate gate=gates(requireCity(targetCity)).stream().filter(g->g.id().equals(a.cityId)).findFirst().orElseThrow();
+            WorldService.CityDto dest = world.staticCity(targetCity);
+            if (dest == null) throw ApiException.notFound("CITY_NOT_FOUND", "City not found.");
+            Gate gate=gates(dest).stream().filter(g->g.id().equals(a.cityId)).findFirst().orElseThrow();
             a.destinationCityId=targetCity;a.targetX=gate.x();a.targetY=gate.y();a.departsAt=departure;
             a.arrivesAt=departure.plusSeconds(b.rules().travelSecondsPerRoute().get(a.type));
         });
+    }
+
+    public record DispatchCommand(long userId, String armyId, String targetCity, Instant departure) { }
+
+    /** Batched equivalent of {@link #dispatchAt}: validates and dispatches many armies in a few SQL round-trips. */
+    @Transactional
+    public java.util.Map<String, String> dispatchBatch(List<DispatchCommand> commands) {
+        java.util.Map<String, String> failures = new java.util.HashMap<>();
+        if (commands == null || commands.isEmpty()) return failures;
+        Balance b = balances.current();
+        lockCommands();
+        Instant now = clock.instant();
+        var travelTimes = b.rules().travelSecondsPerRoute();
+        java.util.Map<String, String[]> runningBattles = new java.util.HashMap<>();
+        jdbc.query("SELECT city_id, checkpoint->>'defenderCountryId' AS def, checkpoint->>'attackerCountryId' AS att "
+                + "FROM battle WHERE status='RUNNING'",
+                rs -> {
+                    runningBattles.put(rs.getString(1), new String[]{rs.getString(2), rs.getString(3)});
+                });
+        List<DispatchCommand> validIds = new ArrayList<>(commands.size());
+        for (DispatchCommand cmd : commands) {
+            if (cmd.departure().isBefore(now.minusSeconds(3)) || cmd.departure().isAfter(now)) {
+                failures.put(cmd.armyId(), "The coordinated departure is not due or was missed.");
+                continue;
+            }
+            try {
+                UUID.fromString(cmd.armyId());
+                validIds.add(cmd);
+            } catch (IllegalArgumentException e) {
+                failures.put(cmd.armyId(), "Army not found.");
+            }
+        }
+        if (validIds.isEmpty()) return failures;
+        java.util.Map<String, CityArmy> loaded = new java.util.HashMap<>(validIds.size() * 2);
+        java.util.Map<String, Long> owners = new java.util.HashMap<>(validIds.size() * 2);
+        String placeholders = String.join(",", java.util.Collections.nCopies(validIds.size(), "?::uuid"));
+        Object[] args = validIds.stream().map(DispatchCommand::armyId).toArray();
+        jdbc.query("SELECT id::text, user_id, state::text FROM army WHERE id IN (" + placeholders + ") ORDER BY id FOR UPDATE",
+                rs -> {
+                    String id = rs.getString(1);
+                    owners.put(id, rs.getLong(2));
+                    CityArmy a = read(rs.getString(3));
+                    arrive(a, now);
+                    loaded.put(id, a);
+                }, args);
+        HashSet<String> routeEdges = new HashSet<>();
+        for (var r : world.routes()) {
+            routeEdges.add(r.from() + "\0" + r.to());
+            routeEdges.add(r.to() + "\0" + r.from());
+        }
+        java.util.Map<String, List<Gate>> gateCache = new java.util.HashMap<>();
+        List<Object[]> updates = new ArrayList<>(validIds.size());
+        for (DispatchCommand cmd : validIds) {
+            CityArmy a = loaded.get(cmd.armyId());
+            if (a == null || !Long.valueOf(cmd.userId()).equals(owners.get(cmd.armyId()))) {
+                failures.put(cmd.armyId(), "Army not found.");
+                continue;
+            }
+            if (a.arrivesAt != null) {
+                failures.put(cmd.armyId(), "Wait for this army to arrive first.");
+                continue;
+            }
+            if (runningBattles.containsKey(a.cityId)) {
+                failures.put(cmd.armyId(), "An army in combat cannot move or disband.");
+                continue;
+            }
+            String[] targetSides = runningBattles.get(cmd.targetCity());
+            if (targetSides != null && !a.countryId.equals(targetSides[0]) && !a.countryId.equals(targetSides[1])) {
+                failures.put(cmd.armyId(), "Two other countries are already fighting here.");
+                continue;
+            }
+            if (!routeEdges.contains(a.cityId + "\0" + cmd.targetCity())) {
+                failures.put(cmd.armyId(), "Choose a connected city.");
+                continue;
+            }
+            WorldService.CityDto dest = world.staticCity(cmd.targetCity());
+            if (dest == null) {
+                failures.put(cmd.armyId(), "City not found.");
+                continue;
+            }
+            List<Gate> destGates = gateCache.computeIfAbsent(cmd.targetCity(), k -> gates(dest));
+            Gate gate = destGates.stream().filter(g -> g.id().equals(a.cityId)).findFirst().orElse(null);
+            if (gate == null) {
+                failures.put(cmd.armyId(), "Choose a connected city.");
+                continue;
+            }
+            a.destinationCityId = cmd.targetCity();
+            a.targetX = gate.x();
+            a.targetY = gate.y();
+            a.departsAt = cmd.departure();
+            a.arrivesAt = cmd.departure().plusSeconds(travelTimes.get(a.type));
+            updates.add(new Object[]{a.cityId, write(a), cmd.armyId()});
+        }
+        if (!updates.isEmpty()) {
+            jdbc.batchUpdate("UPDATE army SET city_id = ?, state = ?::jsonb WHERE id = ?::uuid", updates);
+        }
+        return failures;
     }
 
     /** Public movement metadata only; troop composition, food and leader statistics are omitted by AI snapshots. */
@@ -415,12 +514,16 @@ public class CityArmyService {
     }
 
     private List<CityArmy> mutate(long userId, String id, Consumer<CityArmy> command) {
+        mutateOnly(userId, id, command);
+        return own(userId);
+    }
+
+    private void mutateOnly(long userId, String id, Consumer<CityArmy> command) {
         lockCommands();
         CityArmy a = lockArmy(userId, id);
         idle(a);
         command.accept(a);
         jdbc.update("UPDATE army SET city_id = ?, state = ?::jsonb WHERE id = ?::uuid", a.cityId, write(a), id);
-        return own(userId);
     }
 
     private CityArmy lockArmy(long userId, String id) {
@@ -550,10 +653,11 @@ public class CityArmyService {
     private List<Gate> gates(WorldService.CityDto city) {
         List<Gate> result = new ArrayList<>();
         HashSet<Integer> occupied = new HashSet<>();
-        for (WorldService.RouteDto r : world.world().routes()) {
+        for (WorldService.RouteDto r : world.routes()) {
             String other = r.from().equals(city.id()) ? r.to() : r.to().equals(city.id()) ? r.from() : null;
             if (other == null) continue;
-            WorldService.CityDto next = requireCity(other);
+            WorldService.CityDto next = world.staticCity(other);
+            if (next == null) next = requireCity(other);
             double dx = next.x() - city.x(), dy = next.y() - city.y();
             double scale = (GRID_SIZE - 1) / 2.0 / Math.max(Math.abs(dx), Math.abs(dy));
             int x = (int) Math.round((GRID_SIZE - 1) / 2.0 + dx * scale);

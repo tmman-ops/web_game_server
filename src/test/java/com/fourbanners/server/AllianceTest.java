@@ -470,4 +470,38 @@ class AllianceTest {
             jdbc.update("UPDATE city SET multiplier=? WHERE id=?", oldMult, target);
         }
     }
+
+    @Test void largeAllianceAssessesHundredsOfArmiesQuicklyWithoutTimingOut() throws Exception {
+        jdbc.update("UPDATE alliance SET kills=800000 WHERE id=?", group);
+        for (int i = 0; i < 20; i++) {
+            long b = bot();
+            for (int j = 0; j < 20; j++) army(b, "INFANTRY", 600);
+        }
+        order("ATTACK", target);
+        long start = System.nanoTime();
+        ai.tick();
+        long elapsedMs = (System.nanoTime() - start) / 1_000_000;
+        var detail = alliances.detail(user, group);
+        assertThat(detail.responses()).hasSize(20);
+        assertThat(detail.assignments()).isNotEmpty();
+        assertThat(elapsedMs).isLessThan(3000L);
+    }
+
+    @Test void armiesInActiveBattleCityAreSkippedDuringAssessment() throws Exception {
+        long member = bot();
+        army(member, "INFANTRY", 1000);
+        jdbc.update("INSERT INTO battle(city_id,status,checkpoint,next_action_at) VALUES (?,'RUNNING','{}'::jsonb,?)",
+                home, java.sql.Timestamp.from(clock.instant().plusSeconds(3600)));
+        try {
+            assertThat(world.city(home).battleActive()).isTrue();
+            order("ATTACK", target);
+            ai.tick();
+            var detail = alliances.detail(user, group);
+            assertThat(detail.responses()).hasSize(1);
+            assertThat(detail.responses().getFirst().status()).isEqualTo("DECLINED");
+            assertThat(detail.assignments()).isEmpty();
+        } finally {
+            jdbc.update("DELETE FROM battle WHERE city_id=?", home);
+        }
+    }
 }

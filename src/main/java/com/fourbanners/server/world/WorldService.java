@@ -188,13 +188,22 @@ public class WorldService {
 
     public CityDto city(String id) {
         if (id == null || !cityById.containsKey(id)) return null;
-        return jdbc.queryForObject("SELECT id,name,name_zh,x,y,country_id,multiplier,initial,neutral_soldiers FROM city WHERE id=?",
+        return jdbc.queryForObject("SELECT id,name,name_zh,x,y,country_id,multiplier,initial,neutral_soldiers,"
+                + "EXISTS(SELECT 1 FROM battle b WHERE b.city_id=city.id AND b.status='RUNNING') FROM city WHERE id=?",
                 (rs,i) -> new CityDto(rs.getString(1),rs.getString(2),rs.getString(3),rs.getInt(4),rs.getInt(5),
-                        rs.getString(6),rs.getDouble(7),rs.getBoolean(8),rs.getInt(9)),id);
+                        rs.getString(6),rs.getDouble(7),rs.getBoolean(8),rs.getInt(9),rs.getBoolean(10)),id);
     }
 
     public Map<String, Double> multipliers() {
         return multipliers;
+    }
+
+    public List<RouteDto> routes() {
+        return routes;
+    }
+
+    public CityDto staticCity(String id) {
+        return id == null ? null : cityById.get(id);
     }
 
     public WorldDto world() {
