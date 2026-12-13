@@ -325,7 +325,23 @@ class AllianceTest {
         jdbc.update("UPDATE player_state SET country_id=? WHERE user_id=?",other,id);
         jdbc.update("UPDATE game_user SET is_admin=true WHERE id=?",id);
         assertThat(observer.get("/api/alliances/"+group).code()).isEqualTo("OTHER_COUNTRY");
-        assertThat(observer.get("/api/admin/alliances").body().path("alliances").findValuesAsText("id")).contains(Long.toString(group));
+        long higherGroup=observer.post("/api/alliances",Map.of("name","Higher level alliance")).body().path("id").asLong();
+        try {
+            jdbc.update("UPDATE alliance SET kills=10000 WHERE id=?",higherGroup);
+            var adminList=observer.get("/api/admin/alliances").body();
+            var ids=adminList.path("alliances").findValuesAsText("id");
+            assertThat(ids).contains(Long.toString(higherGroup),Long.toString(group));
+            assertThat(ids.indexOf(Long.toString(higherGroup))).isLessThan(ids.indexOf(Long.toString(group)));
+            assertThat(adminList.path("activities")).anySatisfy(act->{
+                assertThat(act.path("allianceId").asLong()).isEqualTo(group);
+                assertThat(act.path("countryId").asText()).isEqualTo(country);
+                assertThat(act.at("/order/kind").asText()).isEqualTo("ATTACK");
+                assertThat(act.path("responses")).hasSize(1);
+                assertThat(act.path("assignments")).hasSize(1);
+            });
+        } finally {
+            jdbc.update("DELETE FROM alliance WHERE id=?",higherGroup);
+        }
         var result=observer.get("/api/admin/alliances/"+group);
         assertThat(result.status()).isEqualTo(200);
         assertThat(result.body().at("/order/kind").asText()).isEqualTo("ATTACK");

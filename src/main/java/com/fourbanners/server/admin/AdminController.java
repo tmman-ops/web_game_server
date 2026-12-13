@@ -59,7 +59,7 @@ public class AdminController {
     @GetMapping("/api/admin/alliances")
     Map<String,Object> alliances(@AuthenticationPrincipal GamePrincipal p) {
         requireAdmin(p);
-        return Map.of("alliances",alliances.all());
+        return Map.of("alliances",alliances.all(),"activities",alliances.recentActivities(100));
     }
 
     @GetMapping("/api/admin/alliances/{id}")

@@ -22,6 +22,7 @@ public class AllianceService {
     public record Response(long userId, String username, String status, String reason, int committed, int available, double score) { }
     public record Assignment(String armyId, long userId, String status, String reason) { }
     public record OrderDetail(Order order, List<Response> responses, List<Assignment> assignments) { }
+    public record Activity(long allianceId, String allianceName, String countryId, int allianceLevel, Order order, List<Response> responses, List<Assignment> assignments) { }
     public record Detail(Group alliance, List<Member> members, Order order, List<Response> responses, List<Assignment> assignments, List<OrderDetail> orders) { }
     public record Request(String kind, String cityId, Instant arriveAt, int priority, Instant expiresAt) {
         public Request(String kind,String cityId,Instant arriveAt,int priority) { this(kind,cityId,arriveAt,priority,null); }
@@ -45,17 +46,71 @@ public class AllianceService {
     public List<Group> list(long user) {
         return groups("WHERE a.country_id=?",country(user));
     }
-    public List<Group> all() { return groups(""); }
+    public List<Group> all() {
+        return groups("").stream()
+                .sorted(Comparator.comparingInt(Group::level).reversed()
+                        .thenComparing(Comparator.comparingLong(Group::kills).reversed())
+                        .thenComparingLong(Group::id))
+                .toList();
+    }
+    public List<Activity> recentActivities(int limit) {
+        int bounded = Math.max(1, Math.min(200, limit));
+        record Row(long allianceId, String allianceName, String countryId, int allianceLevel, Order order) {}
+        var rows = jdbc.query(
+                "SELECT o.id, o.alliance_id, a.name AS alliance_name, a.country_id, a.kills AS alliance_kills, "
+                        + "o.kind, o.city_id, o.arrive_at, o.priority, o.status, o.reason, o.expires_at "
+                        + "FROM alliance_order o JOIN alliance a ON a.id = o.alliance_id "
+                        + "ORDER BY (o.status = 'ACTIVE') DESC, o.id DESC LIMIT ?",
+                (r, i) -> new Row(
+                        r.getLong("alliance_id"),
+                        r.getString("alliance_name"),
+                        r.getString("country_id"),
+                        levelForKills(r.getLong("alliance_kills")),
+                        new Order(r.getLong("id"), r.getLong("alliance_id"), r.getString("kind"), r.getString("city_id"),
+                                r.getTimestamp("arrive_at").toInstant(), r.getInt("priority"), r.getString("status"),
+                                r.getString("reason"), r.getTimestamp("expires_at").toInstant())),
+                bounded);
+        if (rows.isEmpty()) return List.of();
+        List<Long> orderIds = rows.stream().map(r -> r.order().id()).toList();
+        String placeholders = String.join(",", Collections.nCopies(orderIds.size(), "?"));
+        Object[] idArgs = orderIds.toArray();
+        Map<Long, List<Response>> responsesByOrder = new HashMap<>();
+        jdbc.query("SELECT r.*, u.username FROM alliance_response r JOIN game_user u ON u.id = r.user_id "
+                        + "WHERE r.order_id IN (" + placeholders + ") ORDER BY r.order_id, r.user_id",
+                rs -> {
+                    responsesByOrder.computeIfAbsent(rs.getLong("order_id"), k -> new ArrayList<>())
+                            .add(new Response(rs.getLong("user_id"), rs.getString("username"), rs.getString("status"),
+                                    rs.getString("reason"), rs.getInt("committed"), rs.getInt("available"), rs.getDouble("score")));
+                }, idArgs);
+        Map<Long, List<Assignment>> assignmentsByOrder = new HashMap<>();
+        jdbc.query("SELECT * FROM alliance_assignment WHERE order_id IN (" + placeholders + ") ORDER BY order_id, id",
+                rs -> {
+                    assignmentsByOrder.computeIfAbsent(rs.getLong("order_id"), k -> new ArrayList<>())
+                            .add(new Assignment(rs.getString("army_id"), rs.getLong("user_id"), rs.getString("status"),
+                                    rs.getString("reason")));
+                }, idArgs);
+        return rows.stream()
+                .map(r -> new Activity(
+                        r.allianceId(), r.allianceName(), r.countryId(), r.allianceLevel(), r.order(),
+                        responsesByOrder.getOrDefault(r.order().id(), List.of()),
+                        assignmentsByOrder.getOrDefault(r.order().id(), List.of())))
+                .toList();
+    }
+    private static int levelForKills(long kills) {
+        long remaining=kills;
+        int level=1;
+        while(level<28 && remaining>=2000L*level) {
+            remaining-=2000L*level;
+            level++;
+        }
+        return level;
+    }
     private List<Group> groups(String where,Object... arg) {
         return jdbc.query("SELECT a.*, (SELECT count(*) FROM alliance_member m WHERE m.alliance_id=a.id) AS members FROM alliance a "+where+" ORDER BY a.id",
                 (r,i)->{
-                    long remaining=r.getLong("kills");
-                    int level=1;
-                    while(level<28 && remaining>=2000L*level) {
-                        remaining-=2000L*level;
-                        level++;
-                    }
-                    return new Group(r.getLong("id"),r.getString("name"),r.getString("country_id"),r.getLong("leader_id"),r.getLong("kills"),
+                    long kills=r.getLong("kills");
+                    int level=levelForKills(kills);
+                    return new Group(r.getLong("id"),r.getString("name"),r.getString("country_id"),r.getLong("leader_id"),kills,
                             level,6+2*(level-1),r.getInt("members"),r.getInt("minimum_level"),r.getBoolean("invite_only"));
                 },arg);
     }
