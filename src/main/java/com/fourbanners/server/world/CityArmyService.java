@@ -558,12 +558,27 @@ public class CityArmyService {
         if (!admitted(cityId, country)) throw ApiException.conflict("BATTLE_FULL", "Two other countries are already fighting here.");
     }
 
+    /** Fast lock-free check using the moving-army partial index before acquiring the command lock. */
+    public boolean hasDueArrivals() {
+        var now = java.sql.Timestamp.from(clock.instant());
+        return Boolean.TRUE.equals(jdbc.queryForObject(
+                "SELECT EXISTS(SELECT 1 FROM army WHERE state->>'arrivesAt' IS NOT NULL "
+                        + "AND ((state->>'arrivesAt')::timestamptz <= ? "
+                        + "OR (state->>'nextHopAt' IS NOT NULL AND (state->>'nextHopAt')::timestamptz <= ?)))",
+                Boolean.class, now, now));
+    }
+
     /** The scheduler settles travel even if no player is watching. */
     @Transactional
     public void settleArrivals() {
         lockCommands();
-        jdbc.query("SELECT state::text FROM army WHERE state->>'arrivesAt' IS NOT NULL ORDER BY state->>'arrivesAt', id",
-                (rs, i) -> read(rs.getString(1))).forEach(a -> arrive(a, clock.instant()));
+        Instant now = clock.instant();
+        var ts = java.sql.Timestamp.from(now);
+        jdbc.query("SELECT state::text FROM army WHERE state->>'arrivesAt' IS NOT NULL "
+                        + "AND ((state->>'arrivesAt')::timestamptz <= ? "
+                        + "OR (state->>'nextHopAt' IS NOT NULL AND (state->>'nextHopAt')::timestamptz <= ?)) "
+                        + "ORDER BY state->>'arrivesAt', id",
+                (rs, i) -> read(rs.getString(1)), ts, ts).forEach(a -> arrive(a, now));
     }
 
     private void arrive(CityArmy a, Instant now) {
@@ -606,6 +621,13 @@ public class CityArmyService {
 
     public void saveArmy(CityArmy a) {
         jdbc.update("UPDATE army SET city_id=?,state=?::jsonb WHERE id=?::uuid", a.cityId, write(a), a.id);
+    }
+
+    public void saveArmies(List<CityArmy> armies) {
+        if (armies.isEmpty()) return;
+        List<Object[]> args = new ArrayList<>(armies.size());
+        for (CityArmy a : armies) args.add(new Object[]{a.cityId, write(a), a.id});
+        jdbc.batchUpdate("UPDATE army SET city_id=?,state=?::jsonb WHERE id=?::uuid", args);
     }
 
     /** Snapshot current leader abilities on admission, never rewrite an active battle's stats. */

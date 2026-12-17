@@ -101,23 +101,78 @@ public class EconomyService {
         return toMe(ctx, detached, b, now);
     }
 
+    public sealed interface BatchCommand {
+        record EstablishLand(String cityId) implements BatchCommand { }
+        record Build(String landId, Integer slot, String typeName) implements BatchCommand { }
+        record Recruit(String cityId) implements BatchCommand { }
+        record Train(String landId, String typeName, Integer tier, Integer count) implements BatchCommand { }
+        record Invent(String landId, String typeName, Integer tier) implements BatchCommand { }
+        record DismissLeader(String leaderId) implements BatchCommand { }
+    }
+
+    public record BatchResult(int succeeded, ApiException failure) { }
+
+    /**
+     * Executes a batch of pure-economy commands under a single player_state lock and write.
+     * Each command validates before mutating state; on {@link ApiException}, prior succeeded
+     * mutations are saved once and the failure is returned without executing remaining commands.
+     */
+    @Transactional
+    public BatchResult executeBatch(long userId, List<BatchCommand> commands) {
+        if (commands == null || commands.isEmpty()) return new BatchResult(0, null);
+        Balance b = balances.current();
+        PlayerStateStore.Locked ctx = store.lockAndLoad(userId);
+        if (ctx == null) {
+            throw new ApiException(HttpStatus.NOT_FOUND, "PLAYER_NOT_FOUND", "No player state exists for this account.");
+        }
+        PlayerState s = ctx.state();
+        Instant now = clock.instant();
+        Production.settle(s, b, world.multipliers(), now);
+        Op op = new Op(ctx, s, b, now);
+        int succeeded = 0;
+        ApiException failure = null;
+        for (BatchCommand cmd : commands) {
+            try {
+                switch (cmd) {
+                    case BatchCommand.EstablishLand c -> applyEstablishLand(op, c.cityId());
+                    case BatchCommand.Build c -> applyBuild(op, c.landId(), c.slot(), c.typeName());
+                    case BatchCommand.Recruit c -> applyRecruit(op, c.cityId());
+                    case BatchCommand.Train c -> applyTrain(op, c.landId(), c.typeName(), c.tier(), c.count());
+                    case BatchCommand.Invent c -> applyInvent(op, c.landId(), c.typeName(), c.tier());
+                    case BatchCommand.DismissLeader c -> applyDismissLeader(op, userId, c.leaderId());
+                }
+                succeeded++;
+            } catch (ApiException e) {
+                failure = e;
+                break;
+            }
+        }
+        if (succeeded > 0) {
+            Production.settle(s, b, world.multipliers(), now);
+            store.save(userId, s);
+        }
+        return new BatchResult(succeeded, failure);
+    }
+
     @Transactional
     public MeResponse establishLand(long userId, String cityId) {
-        return mutate(userId, op -> {
-            Balance b = op.balance();
-            PlayerState s = op.state();
-            WorldService.CityDto city = friendlyCity(op.ctx().countryId(), cityId);
-            if (s.lands.size() >= b.maxLands()) {
-                throw ApiException.conflict("LAND_LIMIT_REACHED", "You already own the maximum of " + b.maxLands() + " lands.");
+        return mutate(userId, op -> applyEstablishLand(op, cityId));
+    }
+
+    private void applyEstablishLand(Op op, String cityId) {
+        Balance b = op.balance();
+        PlayerState s = op.state();
+        WorldService.CityDto city = friendlyCity(op.ctx().countryId(), cityId);
+        if (s.lands.size() >= b.maxLands()) {
+            throw ApiException.conflict("LAND_LIMIT_REACHED", "You already own the maximum of " + b.maxLands() + " lands.");
+        }
+        for (PlayerState.Land l : s.lands) {
+            if (l.cityId.equals(city.id())) {
+                throw ApiException.conflict("LAND_ALREADY_IN_CITY", "You already own a land in this city.");
             }
-            for (PlayerState.Land l : s.lands) {
-                if (l.cityId.equals(city.id())) {
-                    throw ApiException.conflict("LAND_ALREADY_IN_CITY", "You already own a land in this city.");
-                }
-            }
-            spend(s, null, new Balance.Cost(b.landCost(), 0, 0, 0));
-            s.lands.add(newLand(b, city.id(), op.now()));
-        });
+        }
+        spend(s, null, new Balance.Cost(b.landCost(), 0, 0, 0));
+        s.lands.add(newLand(b, city.id(), op.now()));
     }
 
     /**
@@ -127,64 +182,68 @@ public class EconomyService {
      */
     @Transactional
     public MeResponse build(long userId, String landId, Integer slot, String typeName) {
-        return mutate(userId, op -> {
-            Balance b = op.balance();
-            PlayerState s = op.state();
-            PlayerState.Land land = ownLand(s, landId);
-            if (slot == null || slot < 0 || slot >= Balance.SLOTS) {
-                throw ApiException.badRequest("INVALID_SLOT", "Slot must be an integer from 0 to " + (Balance.SLOTS - 1) + ".");
+        return mutate(userId, op -> applyBuild(op, landId, slot, typeName));
+    }
+
+    private void applyBuild(Op op, String landId, Integer slot, String typeName) {
+        Balance b = op.balance();
+        PlayerState s = op.state();
+        PlayerState.Land land = ownLand(s, landId);
+        if (slot == null || slot < 0 || slot >= Balance.SLOTS) {
+            throw ApiException.badRequest("INVALID_SLOT", "Slot must be an integer from 0 to " + (Balance.SLOTS - 1) + ".");
+        }
+        BuildingType type = BuildingType.parse(typeName);
+        if (type == null) {
+            throw ApiException.badRequest("INVALID_BUILDING_TYPE", "Unknown building type.");
+        }
+        for (PlayerState.Job j : s.jobs) {
+            if (PlayerState.Job.BUILD.equals(j.kind) && land.id.equals(j.landId) && slot.equals(j.slot)) {
+                throw ApiException.conflict("BUILD_IN_PROGRESS", "This slot already has construction in progress.");
             }
-            BuildingType type = BuildingType.parse(typeName);
-            if (type == null) {
-                throw ApiException.badRequest("INVALID_BUILDING_TYPE", "Unknown building type.");
-            }
-            for (PlayerState.Job j : s.jobs) {
-                if (PlayerState.Job.BUILD.equals(j.kind) && land.id.equals(j.landId) && slot.equals(j.slot)) {
-                    throw ApiException.conflict("BUILD_IN_PROGRESS", "This slot already has construction in progress.");
-                }
-            }
-            PlayerState.Building existing = land.buildingAt(slot);
-            int targetLevel;
-            if (existing == null) {
-                targetLevel = 1;
-            } else if (!existing.type.equals(type.name())) {
-                throw ApiException.conflict("SLOT_OCCUPIED", "This slot already holds a different building.");
-            } else if (existing.level >= b.maxLevel(type)) {
-                throw ApiException.conflict("MAX_LEVEL_REACHED", "This building is already at the maximum level.");
-            } else {
-                targetLevel = existing.level + 1;
-            }
-            requireJobCapacity(s);
-            Balance.Cost cost = b.building(type).cost().times(targetLevel);
-            spend(s, land, cost);
-            PlayerState.Job job = newJob(PlayerState.Job.BUILD, land.id, cost, op.now(),
-                    op.now().plusSeconds(b.rules().buildingSecondsPerLevel() * targetLevel));
-            job.type = type.name();
-            job.slot = slot;
-            job.targetLevel = targetLevel;
-            s.jobs.add(job);
-        });
+        }
+        PlayerState.Building existing = land.buildingAt(slot);
+        int targetLevel;
+        if (existing == null) {
+            targetLevel = 1;
+        } else if (!existing.type.equals(type.name())) {
+            throw ApiException.conflict("SLOT_OCCUPIED", "This slot already holds a different building.");
+        } else if (existing.level >= b.maxLevel(type)) {
+            throw ApiException.conflict("MAX_LEVEL_REACHED", "This building is already at the maximum level.");
+        } else {
+            targetLevel = existing.level + 1;
+        }
+        requireJobCapacity(s);
+        Balance.Cost cost = b.building(type).cost().times(targetLevel);
+        spend(s, land, cost);
+        PlayerState.Job job = newJob(PlayerState.Job.BUILD, land.id, cost, op.now(),
+                op.now().plusSeconds(b.rules().buildingSecondsPerLevel() * targetLevel));
+        job.type = type.name();
+        job.slot = slot;
+        job.targetLevel = targetLevel;
+        s.jobs.add(job);
     }
 
     @Transactional
     public MeResponse recruit(long userId, String cityId) {
-        return mutate(userId, op -> {
-            Balance b = op.balance();
-            PlayerState s = op.state();
-            WorldService.CityDto city = friendlyCity(op.ctx().countryId(), cityId);
-            if (s.leaders.size() >= b.maxLeaders()) {
-                throw ApiException.conflict("LEADER_LIMIT_REACHED", "You already have the maximum of " + b.maxLeaders() + " leaders.");
-            }
-            Instant now = op.now();
-            if (s.recruitAvailableAt != null && now.isBefore(s.recruitAvailableAt)) {
-                throw ApiException.conflict("RECRUIT_COOLDOWN", "Recruitment is on cooldown until " + s.recruitAvailableAt + ".");
-            }
-            spend(s, null, new Balance.Cost(b.recruitCost(), 0, 0, 0));
-            var leader=LeaderGenerator.roll(b, ThreadLocalRandom.current(), now, city.id());
-            heroes.apply(leader,ThreadLocalRandom.current());
-            s.leaders.add(leader);
-            s.recruitAvailableAt = now.plusSeconds(b.recruitCooldownSeconds());
-        });
+        return mutate(userId, op -> applyRecruit(op, cityId));
+    }
+
+    private void applyRecruit(Op op, String cityId) {
+        Balance b = op.balance();
+        PlayerState s = op.state();
+        WorldService.CityDto city = friendlyCity(op.ctx().countryId(), cityId);
+        if (s.leaders.size() >= b.maxLeaders()) {
+            throw ApiException.conflict("LEADER_LIMIT_REACHED", "You already have the maximum of " + b.maxLeaders() + " leaders.");
+        }
+        Instant now = op.now();
+        if (s.recruitAvailableAt != null && now.isBefore(s.recruitAvailableAt)) {
+            throw ApiException.conflict("RECRUIT_COOLDOWN", "Recruitment is on cooldown until " + s.recruitAvailableAt + ".");
+        }
+        spend(s, null, new Balance.Cost(b.recruitCost(), 0, 0, 0));
+        var leader=LeaderGenerator.roll(b, ThreadLocalRandom.current(), now, city.id());
+        heroes.apply(leader,ThreadLocalRandom.current());
+        s.leaders.add(leader);
+        s.recruitAvailableAt = now.plusSeconds(b.recruitCooldownSeconds());
     }
 
     /**
@@ -196,56 +255,58 @@ public class EconomyService {
      */
     @Transactional
     public MeResponse train(long userId, String landId, String typeName, Integer tier, Integer count) {
-        return mutate(userId, op -> {
-            Balance b = op.balance();
-            PlayerState s = op.state();
-            PlayerState.Land land = ownLand(s, landId);
-            UnitType type = UnitType.parse(typeName);
-            if (type == null) {
-                throw ApiException.badRequest("INVALID_UNIT_TYPE", "Unknown unit type.");
+        return mutate(userId, op -> applyTrain(op, landId, typeName, tier, count));
+    }
+
+    private void applyTrain(Op op, String landId, String typeName, Integer tier, Integer count) {
+        Balance b = op.balance();
+        PlayerState s = op.state();
+        PlayerState.Land land = ownLand(s, landId);
+        UnitType type = UnitType.parse(typeName);
+        if (type == null) {
+            throw ApiException.badRequest("INVALID_UNIT_TYPE", "Unknown unit type.");
+        }
+        if (tier == null || tier < 1 || tier > Balance.TIERS) {
+            throw ApiException.badRequest("INVALID_TIER", "Tier must be an integer from 1 to " + Balance.TIERS + ".");
+        }
+        if (count == null || count < 1 || count > 1000) {
+            throw ApiException.badRequest("INVALID_COUNT", "Count must be an integer from 1 to 1000.");
+        }
+        int barracks = 0;
+        for (PlayerState.Building bl : land.buildings) {
+            if (bl.type.equals(type.building().name())) {
+                barracks = Math.max(barracks, bl.level);
             }
-            if (tier == null || tier < 1 || tier > Balance.TIERS) {
-                throw ApiException.badRequest("INVALID_TIER", "Tier must be an integer from 1 to " + Balance.TIERS + ".");
+        }
+        if (barracks == 0) {
+            throw ApiException.conflict("BARRACKS_REQUIRED", "This land needs a " + type.building() + " to train " + type + ".");
+        }
+        int eliteTier = Math.min(3, Balance.TIERS);
+        if (tier >= eliteTier && barracks < b.rules().militaryMaxLevel()) {
+            throw ApiException.conflict("BARRACKS_MAX_LEVEL_REQUIRED",
+                    "Tier " + tier + " requires a " + type.building() + " of level " + b.rules().militaryMaxLevel() + ".");
+        }
+        if (!land.hasInvented(type.name(), tier)) {
+            throw ApiException.conflict("INVENTION_REQUIRED",
+                    "Tier " + tier + " " + type + " must be invented at the technology building before it can be trained.");
+        }
+        requireJobCapacity(s);
+        Balance.Cost cost = b.unitCost(type, tier).times(count);
+        spend(s, land, cost);
+        Instant start = op.now();
+        for (PlayerState.Job j : s.jobs) {
+            if (PlayerState.Job.TRAIN.equals(j.kind) && land.id.equals(j.landId) && type.name().equals(j.type)
+                    && j.finishesAt.isAfter(start)) {
+                start = j.finishesAt;
             }
-            if (count == null || count < 1 || count > 1000) {
-                throw ApiException.badRequest("INVALID_COUNT", "Count must be an integer from 1 to 1000.");
-            }
-            int barracks = 0;
-            for (PlayerState.Building bl : land.buildings) {
-                if (bl.type.equals(type.building().name())) {
-                    barracks = Math.max(barracks, bl.level);
-                }
-            }
-            if (barracks == 0) {
-                throw ApiException.conflict("BARRACKS_REQUIRED", "This land needs a " + type.building() + " to train " + type + ".");
-            }
-            int eliteTier = Math.min(3, Balance.TIERS);
-            if (tier >= eliteTier && barracks < b.rules().militaryMaxLevel()) {
-                throw ApiException.conflict("BARRACKS_MAX_LEVEL_REQUIRED",
-                        "Tier " + tier + " requires a " + type.building() + " of level " + b.rules().militaryMaxLevel() + ".");
-            }
-            if (!land.hasInvented(type.name(), tier)) {
-                throw ApiException.conflict("INVENTION_REQUIRED",
-                        "Tier " + tier + " " + type + " must be invented at the technology building before it can be trained.");
-            }
-            requireJobCapacity(s);
-            Balance.Cost cost = b.unitCost(type, tier).times(count);
-            spend(s, land, cost);
-            Instant start = op.now();
-            for (PlayerState.Job j : s.jobs) {
-                if (PlayerState.Job.TRAIN.equals(j.kind) && land.id.equals(j.landId) && type.name().equals(j.type)
-                        && j.finishesAt.isAfter(start)) {
-                    start = j.finishesAt;
-                }
-            }
-            long seconds = b.rules().trainingSecondsPerSoldier() * count * b.trainingTimeFactor(tier);
-            seconds = (seconds + barracks - 1) / barracks;
-            PlayerState.Job job = newJob(PlayerState.Job.TRAIN, land.id, cost, start, start.plusSeconds(seconds));
-            job.type = type.name();
-            job.tier = tier;
-            job.count = count;
-            s.jobs.add(job);
-        });
+        }
+        long seconds = b.rules().trainingSecondsPerSoldier() * count * b.trainingTimeFactor(tier);
+        seconds = (seconds + barracks - 1) / barracks;
+        PlayerState.Job job = newJob(PlayerState.Job.TRAIN, land.id, cost, start, start.plusSeconds(seconds));
+        job.type = type.name();
+        job.tier = tier;
+        job.count = count;
+        s.jobs.add(job);
     }
 
     /**
@@ -255,44 +316,46 @@ public class EconomyService {
      */
     @Transactional
     public MeResponse invent(long userId, String landId, String typeName, Integer tier) {
-        return mutate(userId, op -> {
-            Balance b = op.balance();
-            PlayerState s = op.state();
-            PlayerState.Land land = ownLand(s, landId);
-            UnitType type = UnitType.parse(typeName);
-            if (type == null) {
-                throw ApiException.badRequest("INVALID_UNIT_TYPE", "Unknown unit type.");
+        return mutate(userId, op -> applyInvent(op, landId, typeName, tier));
+    }
+
+    private void applyInvent(Op op, String landId, String typeName, Integer tier) {
+        Balance b = op.balance();
+        PlayerState s = op.state();
+        PlayerState.Land land = ownLand(s, landId);
+        UnitType type = UnitType.parse(typeName);
+        if (type == null) {
+            throw ApiException.badRequest("INVALID_UNIT_TYPE", "Unknown unit type.");
+        }
+        if (tier == null || tier < 2 || tier > Balance.TIERS) {
+            throw ApiException.badRequest("INVALID_TIER", "Tier must be an integer from 2 to " + Balance.TIERS + ".");
+        }
+        if (land.hasInvented(type.name(), tier)) {
+            throw ApiException.conflict("ALREADY_INVENTED", "Tier " + tier + " " + type + " is already invented on this land.");
+        }
+        int technology = 0;
+        for (PlayerState.Building bl : land.buildings) {
+            if (bl.type.equals(BuildingType.TECHNOLOGY.name())) {
+                technology = Math.max(technology, bl.level);
             }
-            if (tier == null || tier < 2 || tier > Balance.TIERS) {
-                throw ApiException.badRequest("INVALID_TIER", "Tier must be an integer from 2 to " + Balance.TIERS + ".");
+        }
+        if (technology == 0) {
+            throw ApiException.conflict("TECHNOLOGY_REQUIRED", "This land needs a TECHNOLOGY building to invent soldier tiers.");
+        }
+        for (PlayerState.Job j : s.jobs) {
+            if (PlayerState.Job.INVENT.equals(j.kind) && land.id.equals(j.landId)
+                    && type.name().equals(j.type) && tier.equals(j.tier)) {
+                throw ApiException.conflict("INVENTION_IN_PROGRESS", "This invention is already in progress.");
             }
-            if (land.hasInvented(type.name(), tier)) {
-                throw ApiException.conflict("ALREADY_INVENTED", "Tier " + tier + " " + type + " is already invented on this land.");
-            }
-            int technology = 0;
-            for (PlayerState.Building bl : land.buildings) {
-                if (bl.type.equals(BuildingType.TECHNOLOGY.name())) {
-                    technology = Math.max(technology, bl.level);
-                }
-            }
-            if (technology == 0) {
-                throw ApiException.conflict("TECHNOLOGY_REQUIRED", "This land needs a TECHNOLOGY building to invent soldier tiers.");
-            }
-            for (PlayerState.Job j : s.jobs) {
-                if (PlayerState.Job.INVENT.equals(j.kind) && land.id.equals(j.landId)
-                        && type.name().equals(j.type) && tier.equals(j.tier)) {
-                    throw ApiException.conflict("INVENTION_IN_PROGRESS", "This invention is already in progress.");
-                }
-            }
-            requireJobCapacity(s);
-            Balance.InventionTier def = b.invention().tier(tier);
-            spend(s, land, def.cost());
-            long seconds = (def.seconds() + technology - 1) / technology;
-            PlayerState.Job job = newJob(PlayerState.Job.INVENT, land.id, def.cost(), op.now(), op.now().plusSeconds(seconds));
-            job.type = type.name();
-            job.tier = tier;
-            s.jobs.add(job);
-        });
+        }
+        requireJobCapacity(s);
+        Balance.InventionTier def = b.invention().tier(tier);
+        spend(s, land, def.cost());
+        long seconds = (def.seconds() + technology - 1) / technology;
+        PlayerState.Job job = newJob(PlayerState.Job.INVENT, land.id, def.cost(), op.now(), op.now().plusSeconds(seconds));
+        job.type = type.name();
+        job.tier = tier;
+        s.jobs.add(job);
     }
 
     /**
@@ -339,12 +402,14 @@ public class EconomyService {
 
     @Transactional
     public MeResponse dismissLeader(long userId, String leaderId) {
-        return mutate(userId, op -> {
-            if (jdbc.queryForObject("SELECT count(*) FROM army WHERE user_id=? AND leader_id=?",Integer.class,userId,leaderId)>0)
-                throw ApiException.conflict("LEADER_DEPLOYED","Disband the leader's army before dismissing them.");
-            if (!op.state().leaders.removeIf(l -> l.id.equals(leaderId)))
-                throw ApiException.notFound("LEADER_NOT_FOUND","Leader not found.");
-        });
+        return mutate(userId, op -> applyDismissLeader(op, userId, leaderId));
+    }
+
+    private void applyDismissLeader(Op op, long userId, String leaderId) {
+        if (jdbc.queryForObject("SELECT count(*) FROM army WHERE user_id=? AND leader_id=?",Integer.class,userId,leaderId)>0)
+            throw ApiException.conflict("LEADER_DEPLOYED","Disband the leader's army before dismissing them.");
+        if (!op.state().leaders.removeIf(l -> l.id.equals(leaderId)))
+            throw ApiException.notFound("LEADER_NOT_FOUND","Leader not found.");
     }
 
     @Transactional
@@ -438,7 +503,7 @@ public class EconomyService {
         Map<String, List<String>> adj = adjacency;
         if (adj == null) {
             Map<String, List<String>> m = new HashMap<>();
-            for (WorldService.RouteDto r : world.world().routes()) {
+            for (WorldService.RouteDto r : world.routes()) {
                 m.computeIfAbsent(r.from(), k -> new ArrayList<>()).add(r.to());
                 m.computeIfAbsent(r.to(), k -> new ArrayList<>()).add(r.from());
             }

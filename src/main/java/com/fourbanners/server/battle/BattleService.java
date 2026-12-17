@@ -52,11 +52,18 @@ public class BattleService {
 
     /** Arrival, admission and checkpoints share the command lock, including across server processes. */
     public void tick() {
-        isolated("arrivals",()->armies.settleArrivals());
-        for (String city : jdbc.queryForList("SELECT DISTINCT city_id FROM army WHERE state->>'destinationCityId' IS NULL ORDER BY city_id", String.class))
-            isolated("city "+city,()->startLocked(city));
+        if (armies.hasDueArrivals()) {
+            isolated("arrivals", () -> armies.settleArrivals());
+        }
+        for (String city : jdbc.queryForList(
+                "SELECT DISTINCT a.city_id FROM army a JOIN city c ON c.id=a.city_id "
+                        + "WHERE a.state->>'destinationCityId' IS NULL "
+                        + "AND a.state->>'countryId' IS DISTINCT FROM c.country_id "
+                        + "AND NOT EXISTS (SELECT 1 FROM battle b WHERE b.city_id=a.city_id AND b.status='RUNNING') "
+                        + "ORDER BY a.city_id", String.class))
+            isolated("city " + city, () -> startLocked(city));
         for (Long id : jdbc.queryForList("SELECT id FROM battle WHERE status='RUNNING' AND next_action_at<=? ORDER BY id",
-                Long.class, Timestamp.from(clock.instant()))) isolated("battle "+id,()->advance(id));
+                Long.class, Timestamp.from(clock.instant()))) isolated("battle " + id, () -> advance(id));
     }
     private void isolated(String label,Runnable action) {
         try {transaction.executeWithoutResult(tx->{
@@ -79,15 +86,17 @@ public class BattleService {
         if (attacker == null) return;
         Checkpoint c = new Checkpoint(); c.defenderCountryId=defender; c.attackerCountryId=attacker;
         List<CityArmy> participants = new ArrayList<>();
+        List<CityArmy> clearedPlayerArmies = new ArrayList<>();
         for (CityArmy a : field) {
             if (a.countryId.equals(defender) || a.countryId.equals(attacker)) {
                 armies.refreshLeader(a);
                 a.arrivesAt=null; a.departsAt=null; a.targetX=null; a.targetY=null; a.destinationCityId=null;
                 a.marchRoute.clear(); a.nextHopAt=null;
-                if (a.ownerId != null) armies.saveArmy(a);
+                if (a.ownerId != null) clearedPlayerArmies.add(a);
                 participants.add(a);
             } else settlement.returnHome(a);
         }
+        armies.saveArmies(clearedPlayerArmies);
         var settings = balances.current().combat().settings(); settings.defenderCountryId=defender;
         settings.cityDefenseLevel=defenses.status(cityId).level();
         c.state=BattleEngine.create(participants,settings);
@@ -101,15 +110,18 @@ public class BattleService {
         String cityId=(String)row.get("city_id"); Checkpoint c=read((String)row.get("data"));
         // A newly stationed army is queued once. Only engine round boundaries admit it.
         Set<String> known=new HashSet<>(); c.roster.forEach(a -> known.add(a.id));
+        List<CityArmy> admittedPlayerArmies = new ArrayList<>();
         for (CityArmy a : armies.city(cityId).armies()) if (!known.contains(a.id) && BattleEngine.total(a)>0) {
             if (a.countryId.equals(c.defenderCountryId) || a.countryId.equals(c.attackerCountryId)) {
                 armies.refreshLeader(a);
                 a.arrivesAt=null; a.departsAt=null; a.targetX=null; a.targetY=null; a.destinationCityId=null;
                 a.marchRoute.clear(); a.nextHopAt=null;
                 c.state.pending.add(a); c.roster.add(BattleEngine.copy(a,CityArmy.class));
-                if (a.ownerId != null) armies.saveArmy(a);
+                if (a.ownerId != null) admittedPlayerArmies.add(a);
             } else settlement.returnHome(a);
         }
+        armies.saveArmies(admittedPlayerArmies);
+        List<CityArmy> prevVisible = c.visible;
         int delay=0; String status="RUNNING";
         while (delay == 0) {
             if (c.cursor == c.frames.size()) {
@@ -122,7 +134,9 @@ public class BattleService {
             c.visible=frame.armies(); c.event=frame.event();
             delay=duration(frame.event()); c.durationMs=delay;
             if (c.cursor == c.frames.size() && c.state.turnQueue.isEmpty() && c.state.outcome == null) delay+=10_000;
-            persistVisible(cityId,c);
+        }
+        if ("RUNNING".equals(status)) {
+            persistVisible(cityId, c, prevVisible, false);
         }
         jdbc.update("UPDATE battle SET checkpoint=?::jsonb,current_turn=?,status=?,next_action_at=?, "
                         + "ended_at=CASE WHEN ?='DONE' THEN ? ELSE ended_at END WHERE id=?",
@@ -142,19 +156,53 @@ public class BattleService {
             default -> 0;
         };
     }
-    private void persistVisible(String cityId, Checkpoint c) {
+    private void persistVisible(String cityId, Checkpoint c, List<CityArmy> prevVisible, boolean syncAll) {
         Set<String> alive=new HashSet<>(); c.visible.forEach(a -> alive.add(a.id));
         c.state.armies.forEach(a -> alive.add(a.id));
         Set<String> pending=new HashSet<>(); c.state.pending.forEach(a -> pending.add(a.id));
-        for (CityArmy a : c.roster) if (a.ownerId != null && !alive.contains(a.id) && !pending.contains(a.id))
-            jdbc.update("DELETE FROM army WHERE id=?::uuid",a.id);
-        for (CityArmy a : c.visible) if (a.ownerId != null) armies.saveArmy(a);
-        jdbc.update("UPDATE city_garrison SET armies=?::jsonb WHERE city_id=?",
-                json(c.visible.stream().filter(a -> a.ownerId == null).toList()),cityId);
+        Map<String, String> prevPlayerJson = new HashMap<>();
+        String prevGarrisonJson = null;
+        if (!syncAll && prevVisible != null) {
+            List<CityArmy> prevNeutrals = new ArrayList<>();
+            for (CityArmy a : prevVisible) {
+                if (a.ownerId != null) prevPlayerJson.put(a.id, json(a));
+                else prevNeutrals.add(a);
+            }
+            prevGarrisonJson = json(prevNeutrals);
+        }
+        List<Object[]> deletes = new ArrayList<>();
+        for (CityArmy a : c.roster) {
+            if (a.ownerId != null && !alive.contains(a.id) && !pending.contains(a.id)
+                    && (syncAll || prevPlayerJson.containsKey(a.id))) {
+                deletes.add(new Object[]{a.id});
+            }
+        }
+        if (!deletes.isEmpty()) {
+            jdbc.batchUpdate("DELETE FROM army WHERE id=?::uuid", deletes);
+        }
+        List<Object[]> updates = new ArrayList<>();
+        List<CityArmy> neutrals = new ArrayList<>();
+        for (CityArmy a : c.visible) {
+            if (a.ownerId != null) {
+                String currentJson = json(a);
+                if (syncAll || !currentJson.equals(prevPlayerJson.get(a.id))) {
+                    updates.add(new Object[]{a.cityId, currentJson, a.id});
+                }
+            } else {
+                neutrals.add(a);
+            }
+        }
+        if (!updates.isEmpty()) {
+            jdbc.batchUpdate("UPDATE army SET city_id=?,state=?::jsonb WHERE id=?::uuid", updates);
+        }
+        String currentGarrisonJson = json(neutrals);
+        if (syncAll || !currentGarrisonJson.equals(prevGarrisonJson)) {
+            jdbc.update("UPDATE city_garrison SET armies=?::jsonb WHERE city_id=?", currentGarrisonJson, cityId);
+        }
     }
     /** One final transaction commits ownership, land destruction, survivors and kill credit exactly once. */
     private void finish(long id,String cityId, Checkpoint c) {
-        c.visible=copyArmies(c.state.armies); persistVisible(cityId,c);
+        c.visible=copyArmies(c.state.armies); persistVisible(cityId,c,null,true);
         settlement.finish(id,cityId,c);
     }
     private List<CityArmy> copyArmies(List<CityArmy> a) { return new ArrayList<>(a.stream().map(v->BattleEngine.copy(v,CityArmy.class)).toList()); }

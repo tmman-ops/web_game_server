@@ -153,24 +153,36 @@ public class AiPilotService {
                 resumed++;
             }
         }
-        WorldService.WorldDto publicWorld = null;
-        for (int i = 0; i < RUN_BATCH_SIZE; i++) {
-            final WorldService.WorldDto cachedWorld = publicWorld;
-            WorldService.WorldDto worldRef = cachedWorld != null ? cachedWorld : world.world();
-            publicWorld = worldRef;
-            Reserved r = tx.execute(status -> {jdbc.execute("SET LOCAL lock_timeout = '500ms'");return reserveOne(now, execute, worldRef);});
-            if (r == null) break;
-            reserved.add(r);
-            if(execute)work.add(java.util.concurrent.CompletableFuture.runAsync(()->executeReservedDecision(r.decisionId(),r.userId()),workers));
+        boolean anyDue = Boolean.TRUE.equals(jdbc.queryForObject(
+                "SELECT EXISTS(SELECT 1 FROM ai_bot WHERE next_decision_at <= ? "
+                        + "AND NOT EXISTS (SELECT 1 FROM ai_decision d WHERE d.bot_user_id=ai_bot.user_id AND d.status='RUNNING'))",
+                Boolean.class, Timestamp.from(now)));
+        if (anyDue) {
+            WorldService.WorldDto publicWorld = world.world();
+            List<Movement> publicMovements = new ArrayList<>();
+            armies.publicMovements().forEach(a -> publicMovements.add(new Movement(a.ownerId, a.countryId, a.cityId,
+                    a.destinationCityId, a.departsAt, a.arrivesAt)));
+            List<Movement> sharedMovements = List.copyOf(publicMovements);
+            for (int i = 0; i < RUN_BATCH_SIZE; i++) {
+                Reserved r = tx.execute(status -> {
+                    jdbc.execute("SET LOCAL lock_timeout = '500ms'");
+                    return reserveOne(now, execute, publicWorld, sharedMovements);
+                });
+                if (r == null) break;
+                reserved.add(r);
+                if (execute && !r.plan().actions().isEmpty()) {
+                    work.add(java.util.concurrent.CompletableFuture.runAsync(() -> executeReservedDecision(r.decisionId(), r.userId()), workers));
+                }
+            }
         }
-        if (execute) {
+        if (execute && !work.isEmpty()) {
             java.util.concurrent.CompletableFuture.allOf(work.toArray(java.util.concurrent.CompletableFuture[]::new)).join();
         }
         return new RunResult(reserved.size() + resumed, reserved.size() + resumed, execute);
     }
 
-    private Reserved reserveOne(Instant now, boolean execute, WorldService.WorldDto publicWorld) {
-        List<Map<String, Object>> rows = jdbc.queryForList("SELECT user_id, next_decision_at, next_land_index FROM ai_bot "
+    private Reserved reserveOne(Instant now, boolean execute, WorldService.WorldDto publicWorld, List<Movement> sharedMovements) {
+        List<Map<String, Object>> rows = jdbc.queryForList("SELECT user_id, next_decision_at, next_land_index, personality FROM ai_bot "
                 + "WHERE next_decision_at <= ? AND NOT EXISTS (SELECT 1 FROM ai_decision d "
                 + "WHERE d.bot_user_id=ai_bot.user_id AND d.status='RUNNING') "
                 + "ORDER BY next_decision_at FOR UPDATE SKIP LOCKED LIMIT 1", Timestamp.from(now));
@@ -178,31 +190,28 @@ public class AiPilotService {
         Map<String, Object> row = rows.getFirst();
         long userId = ((Number) row.get("user_id")).longValue();
         Instant dueAt = ((Timestamp) row.get("next_decision_at")).toInstant();
-        Snapshot snapshot = snapshot(userId, now, publicWorld);
+        Snapshot snapshot = snapshot(userId, now, publicWorld, sharedMovements);
         int landIndex = ((Number) row.get("next_land_index")).intValue();
-        var personality=AiPersonality.valueOf(jdbc.queryForObject("SELECT personality FROM ai_bot WHERE user_id=?",String.class,userId));
+        var personality = AiPersonality.valueOf((String) row.get("personality"));
         Plan plan = decide(snapshot, landIndex, personality);
         validate(plan);
+        String initialStatus = !execute ? "DRY_RUN" : plan.actions().isEmpty() ? "EXECUTED" : "RUNNING";
         Long id = jdbc.queryForObject("INSERT INTO ai_decision(bot_user_id,due_at,decided_at,snapshot,plan,status) "
                         + "VALUES (?,?,?,?::jsonb,?::jsonb,?) ON CONFLICT (bot_user_id,due_at) DO NOTHING RETURNING id",
-                Long.class, userId, Timestamp.from(dueAt), Timestamp.from(now), json(snapshot), json(plan),
-                execute ? "RUNNING" : "DRY_RUN");
+                Long.class, userId, Timestamp.from(dueAt), Timestamp.from(now), json(snapshot), json(plan), initialStatus);
         if (id == null) return null;
         Instant next = dueAt.plus(INTERVAL);
         while (!next.isAfter(now)) next = next.plus(INTERVAL);
-        jdbc.update("UPDATE ai_bot SET next_decision_at=? WHERE user_id=?", Timestamp.from(next), userId);
-        if (execute && !snapshot.privateState().lands().isEmpty()) {
-            jdbc.update("UPDATE ai_bot SET next_land_index=? WHERE user_id=?",
-                    (landIndex % snapshot.privateState().lands().size() + 1) % snapshot.privateState().lands().size(), userId);
-        }
+        int nextLandIndex = execute && !snapshot.privateState().lands().isEmpty()
+                ? (landIndex % snapshot.privateState().lands().size() + 1) % snapshot.privateState().lands().size()
+                : landIndex;
+        jdbc.update("UPDATE ai_bot SET next_decision_at=?, next_land_index=? WHERE user_id=?",
+                Timestamp.from(next), nextLandIndex, userId);
         return new Reserved(id, userId, plan);
     }
 
-    private Snapshot snapshot(long userId, Instant now, WorldService.WorldDto publicWorld) {
+    private Snapshot snapshot(long userId, Instant now, WorldService.WorldDto publicWorld, List<Movement> movements) {
         MeResponse me = economy.project(userId);
-        List<Movement> movements = new ArrayList<>();
-        armies.publicMovements().forEach(a -> movements.add(new Movement(a.ownerId, a.countryId, a.cityId,
-                a.destinationCityId, a.departsAt, a.arrivesAt)));
         Long group=alliances.membership(userId);
         var order=group==null?null:alliances.latest(group);
         if(order!=null && !order.status().equals("ACTIVE"))order=null;
@@ -697,43 +706,99 @@ public class AiPilotService {
     }
 
     void executeReservedDecision(long decisionId, long userId) {
-        while (Boolean.TRUE.equals(tx.execute(status -> executeNextLocked(decisionId, userId)))) { }
+        while (Boolean.TRUE.equals(tx.execute(status -> executeNextChunkLocked(decisionId, userId)))) { }
     }
 
-    private boolean executeNextLocked(long decisionId, long userId) {
+    private static boolean isPureEconomy(String kind) {
+        return switch (kind) {
+            case "RECRUIT", "DISMISS_LEADER", "ESTABLISH_LAND", "BUILD", "TRAIN", "INVENT" -> true;
+            default -> false;
+        };
+    }
+
+    private static EconomyService.BatchCommand toEconomyCommand(Action action) {
+        Map<String, Object> a = action.arguments();
+        return switch (action.kind()) {
+            case "RECRUIT" -> new EconomyService.BatchCommand.Recruit(string(a, "cityId"));
+            case "DISMISS_LEADER" -> new EconomyService.BatchCommand.DismissLeader(string(a, "leaderId"));
+            case "ESTABLISH_LAND" -> new EconomyService.BatchCommand.EstablishLand(string(a, "cityId"));
+            case "BUILD" -> new EconomyService.BatchCommand.Build(string(a, "landId"), integer(a, "slot"), string(a, "type"));
+            case "TRAIN" -> new EconomyService.BatchCommand.Train(string(a, "landId"), string(a, "type"), integer(a, "tier"), integer(a, "count"));
+            case "INVENT" -> new EconomyService.BatchCommand.Invent(string(a, "landId"), string(a, "type"), integer(a, "tier"));
+            default -> throw new IllegalArgumentException("Not a pure economy action: " + action.kind());
+        };
+    }
+
+    private boolean executeNextChunkLocked(long decisionId, long userId) {
         jdbc.execute("SET LOCAL lock_timeout = '500ms'");
         List<Map<String, Object>> rows = jdbc.queryForList(
                 "SELECT status,plan::text FROM ai_decision WHERE id=? AND bot_user_id=? FOR UPDATE", decisionId, userId);
         if (rows.isEmpty() || !"RUNNING".equals(rows.getFirst().get("status"))) return false;
         Plan plan = readPlan((String) rows.getFirst().get("plan"));
         validate(plan);
-        int index = -1;
+        int start = -1;
         for (int i = 0; i < plan.outcomes().size(); i++) {
-            if ("PENDING".equals(plan.outcomes().get(i).status())) { index = i; break; }
+            if ("PENDING".equals(plan.outcomes().get(i).status())) { start = i; break; }
         }
-        if (index < 0) {
+        if (start < 0) {
             jdbc.update("UPDATE ai_decision SET status='EXECUTED' WHERE id=?", decisionId);
             return false;
         }
-        try {
-            int actionIndex = index;
-            nestedTx.executeWithoutResult(status -> execute(userId, plan.actions().get(actionIndex)));
-            plan.outcomes().set(index, new Outcome(index, "SUCCEEDED", null, null));
+        if (isPureEconomy(plan.actions().get(start).kind())) {
+            List<EconomyService.BatchCommand> batch = new ArrayList<>();
+            int end = start;
+            while (end < plan.actions().size()
+                    && "PENDING".equals(plan.outcomes().get(end).status())
+                    && isPureEconomy(plan.actions().get(end).kind())) {
+                batch.add(toEconomyCommand(plan.actions().get(end)));
+                end++;
+            }
+            EconomyService.BatchResult result = economy.executeBatch(userId, batch);
+            for (int i = 0; i < result.succeeded(); i++) {
+                plan.outcomes().set(start + i, new Outcome(start + i, "SUCCEEDED", null, null));
+            }
+            if (result.failure() != null) {
+                int failedAt = start + result.succeeded();
+                plan.outcomes().set(failedAt, new Outcome(failedAt, "FAILED", result.failure().code(), result.failure().getMessage()));
+                for (int j = failedAt + 1; j < plan.actions().size(); j++) {
+                    if ("PENDING".equals(plan.outcomes().get(j).status()))
+                        plan.outcomes().set(j, new Outcome(j, "SKIPPED", "PRIOR_ACTION_FAILED", "A prior action failed."));
+                }
+                boolean priorSuccess = plan.outcomes().stream().anyMatch(o -> "SUCCEEDED".equals(o.status()));
+                jdbc.update("UPDATE ai_decision SET plan=?::jsonb,status=? WHERE id=?", json(plan),
+                        priorSuccess ? "PARTIAL" : "FAILED", decisionId);
+                return false;
+            }
             boolean complete = plan.outcomes().stream().noneMatch(o -> "PENDING".equals(o.status()));
             jdbc.update("UPDATE ai_decision SET plan=?::jsonb,status=? WHERE id=?", json(plan),
                     complete ? "EXECUTED" : "RUNNING", decisionId);
             return !complete;
-        } catch (ApiException e) {
-            plan.outcomes().set(index, new Outcome(index, "FAILED", e.code(), e.getMessage()));
-            for (int j = index + 1; j < plan.actions().size(); j++) {
-                if ("PENDING".equals(plan.outcomes().get(j).status()))
-                    plan.outcomes().set(j, new Outcome(j, "SKIPPED", "PRIOR_ACTION_FAILED", "A prior action failed."));
-            }
-            boolean priorSuccess = plan.outcomes().stream().anyMatch(o -> "SUCCEEDED".equals(o.status()));
-            jdbc.update("UPDATE ai_decision SET plan=?::jsonb,status=? WHERE id=?", json(plan),
-                    priorSuccess ? "PARTIAL" : "FAILED", decisionId);
-            return false;
         }
+        int cursor = start;
+        while (cursor < plan.actions().size()
+                && "PENDING".equals(plan.outcomes().get(cursor).status())
+                && !isPureEconomy(plan.actions().get(cursor).kind())) {
+            int actionIndex = cursor;
+            try {
+                nestedTx.executeWithoutResult(status -> execute(userId, plan.actions().get(actionIndex)));
+                plan.outcomes().set(actionIndex, new Outcome(actionIndex, "SUCCEEDED", null, null));
+                cursor++;
+            } catch (ApiException e) {
+                plan.outcomes().set(actionIndex, new Outcome(actionIndex, "FAILED", e.code(), e.getMessage()));
+                for (int j = actionIndex + 1; j < plan.actions().size(); j++) {
+                    if ("PENDING".equals(plan.outcomes().get(j).status()))
+                        plan.outcomes().set(j, new Outcome(j, "SKIPPED", "PRIOR_ACTION_FAILED", "A prior action failed."));
+                }
+                boolean priorSuccess = plan.outcomes().stream().anyMatch(o -> "SUCCEEDED".equals(o.status()));
+                jdbc.update("UPDATE ai_decision SET plan=?::jsonb,status=? WHERE id=?", json(plan),
+                        priorSuccess ? "PARTIAL" : "FAILED", decisionId);
+                return false;
+            }
+        }
+        boolean complete = plan.outcomes().stream().noneMatch(o -> "PENDING".equals(o.status()));
+        jdbc.update("UPDATE ai_decision SET plan=?::jsonb,status=? WHERE id=?", json(plan),
+                complete ? "EXECUTED" : "RUNNING", decisionId);
+        return !complete;
     }
 
     private void execute(long userId, Action action) {

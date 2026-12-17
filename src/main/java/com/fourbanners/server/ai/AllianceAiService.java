@@ -5,13 +5,10 @@ import java.sql.Timestamp;
 import java.util.*;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.transaction.PlatformTransactionManager;
-import org.springframework.transaction.TransactionDefinition;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fourbanners.server.alliance.AllianceService;
-import com.fourbanners.server.api.ApiException;
 import com.fourbanners.server.balance.BalanceService;
 import com.fourbanners.server.world.*;
 
@@ -42,22 +39,22 @@ public class AllianceAiService {
     private final ObjectMapper mapper;
     private final Clock clock;
     private final TransactionTemplate tx;
-    private final TransactionTemplate nested;
     private final CityDefenseService defenses;
     public AllianceAiService(JdbcTemplate jdbc,AllianceService alliances,CityArmyService armies,WorldService world,
                              BalanceService balances,ObjectMapper mapper,Clock clock,PlatformTransactionManager tm,CityDefenseService defenses) {
         this.defenses=defenses;
         this.jdbc=jdbc;this.alliances=alliances;this.armies=armies;this.world=world;this.balances=balances;this.mapper=mapper;this.clock=clock;
         tx=new TransactionTemplate(tm);tx.setTimeout(15);
-        nested=new TransactionTemplate(tm);nested.setPropagationBehavior(TransactionDefinition.PROPAGATION_NESTED);
     }
     /** Isolated short transactions prevent one slow alliance or lock conflict from rolling back other alliances' orders. */
     public void tick() {
-        runUnit("settleArrivals", () -> {
-            balances.current();
-            armies.lockCommands();
-            armies.settleArrivals();
-        });
+        if (armies.hasDueArrivals()) {
+            runUnit("settleArrivals", () -> {
+                balances.current();
+                armies.lockCommands();
+                armies.settleArrivals();
+            });
+        }
         Set<Long> handledOrders = new HashSet<>();
         for(long id:jdbc.queryForList("SELECT DISTINCT alliance_id FROM alliance_order WHERE status='ACTIVE' ORDER BY alliance_id",Long.class)) {
             handledOrders.add(id);
@@ -119,23 +116,28 @@ public class AllianceAiService {
                 .sorted(Comparator.comparingInt(AllianceService.Order::priority).reversed().thenComparingLong(AllianceService.Order::id))
                 .toList();
         if (activeOrders.isEmpty()) return;
-        var map = world.world();
-        Map<String, WorldService.CityDto> cityById = new HashMap<>(map.cities().size() * 2);
-        Set<String> friendly = new HashSet<>();
-        for (var c : map.cities()) {
-            cityById.put(c.id(), c);
-            if (group.countryId().equals(c.countryId()) && !c.battleActive()) friendly.add(c.id());
-        }
-        Map<String, List<String>> adj = adjacency(map);
+        Map<Long, Instant> reviewsByOrder = new HashMap<>();
+        jdbc.query("SELECT id, next_review_at FROM alliance_order WHERE alliance_id=? AND status='ACTIVE'",
+                rs -> {
+                    reviewsByOrder.put(rs.getLong(1), rs.getTimestamp(2).toInstant());
+                }, group.id());
+        Set<Long> ordersWithPendingWork = new HashSet<>(jdbc.queryForList(
+                "SELECT DISTINCT a.order_id FROM alliance_assignment a JOIN alliance_order o ON o.id=a.order_id "
+                        + "WHERE o.alliance_id=? AND o.status='ACTIVE' AND a.status IN ('PLANNED','MOVING')",
+                Long.class, group.id()));
+        Map<String, WorldService.CityDto> cityById = null;
+        Set<String> friendly = null;
+        Map<String, List<String>> adj = null;
+        Instant now = clock.instant();
         for (var order : activeOrders) {
-            var target = cityById.get(order.cityId());
+            var target = cityById != null ? cityById.get(order.cityId()) : world.city(order.cityId());
             if (target == null) target = world.city(order.cityId());
             boolean isFriendly = group.countryId().equals(target.countryId());
             if ((order.kind().equals("ATTACK") && isFriendly) || (!order.kind().equals("ATTACK") && !isFriendly)) {
                 end(order, isFriendly ? "COMPLETED" : "INVALIDATED", "Target ownership changed; existing travel continues.");
                 continue;
             }
-            if (!clock.instant().isBefore(order.expiresAt())) {
+            if (!now.isBefore(order.expiresAt())) {
                 end(order, "EXPIRED", "Arrival window ended; existing travel and combat continue.");
                 continue;
             }
@@ -145,11 +147,24 @@ public class AllianceAiService {
                     end(order, "COMPLETED", "City defense fully funded.");
                 continue;
             }
+            Instant review = reviewsByOrder.getOrDefault(order.id(), Instant.EPOCH);
+            boolean reviewDue = !now.isBefore(review) && (!order.kind().equals("ATTACK") || now.isBefore(order.arriveAt()));
+            boolean hasWork = ordersWithPendingWork.contains(order.id());
+            if (!reviewDue && !hasWork) continue;
+            if (cityById == null) {
+                var map = world.world();
+                cityById = new HashMap<>(map.cities().size() * 2);
+                friendly = new HashSet<>();
+                for (var c : map.cities()) {
+                    cityById.put(c.id(), c);
+                    if (group.countryId().equals(c.countryId()) && !c.battleActive()) friendly.add(c.id());
+                }
+                adj = adjacency(map);
+            }
             Map<String, String> nextHop = reversePaths(adj, friendly, order.cityId());
-            Instant review = jdbc.queryForObject("SELECT next_review_at FROM alliance_order WHERE id=?", Timestamp.class, order.id()).toInstant();
-            if (!clock.instant().isBefore(review) && (!order.kind().equals("ATTACK") || clock.instant().isBefore(order.arriveAt()))) {
+            if (reviewDue) {
                 assess(group, order, cityById, nextHop);
-                jdbc.update("UPDATE alliance_order SET next_review_at=? WHERE id=?", Timestamp.from(clock.instant().plusSeconds(30)), order.id());
+                jdbc.update("UPDATE alliance_order SET next_review_at=? WHERE id=?", Timestamp.from(now.plusSeconds(30)), order.id());
             }
             execute(group, order, cityById, nextHop);
         }
@@ -411,7 +426,14 @@ public class AllianceAiService {
             jdbc.batchUpdate("INSERT INTO alliance_assignment(order_id,user_id,army_id,route) VALUES (?,?,?::uuid,?::jsonb) ON CONFLICT DO NOTHING", assignmentRows);
         }
         if (!responseRows.isEmpty()) {
-            jdbc.batchUpdate("INSERT INTO alliance_response(order_id,user_id,status,reason,committed,available,score) VALUES (?,?,?,?,?,?,?) ON CONFLICT(order_id,user_id) DO UPDATE SET status=EXCLUDED.status,reason=EXCLUDED.reason,committed=EXCLUDED.committed,available=EXCLUDED.available,score=EXCLUDED.score", responseRows);
+            jdbc.batchUpdate("INSERT INTO alliance_response(order_id,user_id,status,reason,committed,available,score) VALUES (?,?,?,?,?,?,?) "
+                    + "ON CONFLICT(order_id,user_id) DO UPDATE SET status=EXCLUDED.status,reason=EXCLUDED.reason,"
+                    + "committed=EXCLUDED.committed,available=EXCLUDED.available,score=EXCLUDED.score "
+                    + "WHERE alliance_response.status IS DISTINCT FROM EXCLUDED.status "
+                    + "OR alliance_response.reason IS DISTINCT FROM EXCLUDED.reason "
+                    + "OR alliance_response.committed IS DISTINCT FROM EXCLUDED.committed "
+                    + "OR alliance_response.available IS DISTINCT FROM EXCLUDED.available "
+                    + "OR alliance_response.score IS DISTINCT FROM EXCLUDED.score", responseRows);
         }
     }
     private void execute(AllianceService.Group g, AllianceService.Order o, Map<String, WorldService.CityDto> cityById, Map<String, String> nextHop) {
