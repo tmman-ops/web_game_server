@@ -45,15 +45,35 @@ public class AdminController {
     private final JdbcTemplate jdbc;
     private final com.fourbanners.server.battle.BattleService battles;
     private final com.fourbanners.server.alliance.AllianceService alliances;
+    private final com.fourbanners.server.world.CountryRelationService relations;
     @org.springframework.beans.factory.annotation.Value("${game.ai.scheduler-enabled:true}")
     private boolean aiSchedulerEnabled;
 
-    public AdminController(AdminAccess access, BalanceService balances, JdbcTemplate jdbc, com.fourbanners.server.battle.BattleService battles, com.fourbanners.server.alliance.AllianceService alliances) {
+    public AdminController(AdminAccess access, BalanceService balances, JdbcTemplate jdbc, com.fourbanners.server.battle.BattleService battles,
+                           com.fourbanners.server.alliance.AllianceService alliances,
+                           com.fourbanners.server.world.CountryRelationService relations) {
         this.access = access;
         this.balances = balances;
         this.jdbc = jdbc;
         this.battles = battles;
         this.alliances = alliances;
+        this.relations = relations;
+    }
+
+    public record RelationUpdate(String countryA, String countryB, int score) { }
+
+    @GetMapping("/api/admin/relations")
+    Map<String, Object> relations(@AuthenticationPrincipal GamePrincipal p) {
+        requireAdmin(p);
+        return Map.of("relations", relations.allPairs());
+    }
+
+    @PostMapping("/api/admin/relations")
+    com.fourbanners.server.world.CountryRelationService.RelationDto updateRelation(
+            @AuthenticationPrincipal GamePrincipal p, @RequestBody RelationUpdate body) {
+        requireAdmin(p);
+        if (body == null) throw ApiException.badRequest("MALFORMED_REQUEST", "A JSON request body is required.");
+        return relations.setScore(body.countryA(), body.countryB(), body.score());
     }
 
     @GetMapping("/api/admin/alliances")
