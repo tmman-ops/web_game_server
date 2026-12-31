@@ -166,8 +166,8 @@ When a friendly city `C` has an active battle (`battleActive()`) or visible inco
 
 ---
 
-## 5. Open Decisions to Confirm Before Implementation
+## 5. Confirmed Decisions
 
-1. **UI visibility for country relationships:** Keep server-only for now (with `/api/world` returning `relations`), or also add a Country Relations panel in `web_game_ui` (and optional admin editing)?
-2. **Attack bar tuning:** Confirm whether `1.10×` (neutral) and `1.05× / 1.20× / 1.35× / 1.65×` (`WAR` / `HOSTILE` / `NEUTRAL` / `FRIENDLY`) feel right, or if you want them more/less aggressive.
-3. **Solo AI attacks on enemy countries:** Enable opportunistic solo AI attacks on weak/empty adjacent enemy cities as well, or restrict enemy-country attacks to alliance-coordinated orders only?
+1. **UI visibility for country relationships:** Admin-only panel (`CountryRelationsPanel` inside `AdminView`, backed by `GET/POST /api/admin/relations`).
+2. **Migration version:** Implemented in `V33__country_relations_and_square_garrisons.sql` (`V31` and `V32` were used for performance indexes).
+3. **Stage 5 human army counting:** Count human armies that are stationed at, visibly marching to, **or near** the target city (without ever auto-moving human armies).

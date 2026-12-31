@@ -308,7 +308,7 @@ class RestartPersistenceTest {
         Flyway.configure().dataSource(TestDb.URL, TestDb.USERNAME, TestDb.PASSWORD)
                 .schemas(schema).defaultSchema(schema).load().migrate();
         assertThat(query("SELECT string_agg(neutral_soldiers::text,',' ORDER BY sort_order) FROM city"))
-                .isEqualTo("2000,6000,15000,0,450");
+                .isEqualTo("2000,6000,12000,0,450");
         assertThat(query("SELECT string_agg(city_id,',' ORDER BY city_id) FROM city_garrison")).isEqualTo("active,owned");
         assertThat(query("SELECT checkpoint->>'keep' FROM battle WHERE city_id='active'")).isEqualTo("true");
         assertThat(query("SELECT armies->0->>'id' FROM city_garrison WHERE city_id='owned'")).isEqualTo("existing");

@@ -209,7 +209,7 @@ class CityArmyApiTest extends IntegrationTestBase {
                 "countryId", country)).status()).isEqualTo(200);
         assertThat(c.get("/api/me").body().at("/player/countryId").asText()).isEqualTo(country);
         // multiplier %, total, regular tier, soldiers per regular slot, soldiers per command slot
-        for (int[] spec : new int[][] {{100,2000,1,30,100},{150,6000,2,100,200},{300,15000,3,250,500}}) {
+        for (int[] spec : new int[][] {{100,2000,1,30,100},{150,6000,2,100,200},{300,12000,3,200,400}}) {
             JsonNode city = null;
             for (JsonNode candidate : world.get("cities")) {
                 if (candidate.get("countryId").isNull() && candidate.get("multiplier").asDouble()*100==spec[0]) { city = candidate; break; }

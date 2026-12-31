@@ -56,7 +56,7 @@ public class SeasonService {
             jdbc.update("INSERT INTO archived_battle_report SELECT ?,battle_id,user_id,city_id,created_at,read_at,report FROM battle_report",current.id());
             var botCountries=new HashMap<Long,String>();
             jdbc.query("SELECT u.id,p.country_id FROM game_user u LEFT JOIN player_state p ON p.user_id=u.id WHERE u.is_bot",r->{botCountries.put(r.getLong(1),r.getString(2));});
-            for(String table:List.of("battle_report","alliance","ai_decision","army","battle","city_garrison","player_state","route","city","season_enrollment"))jdbc.update("DELETE FROM "+table);
+            for(String table:List.of("battle_report","alliance","ai_decision","army","battle","city_garrison","player_state","route","city","season_enrollment","country_relation"))jdbc.update("DELETE FROM "+table);
             var s=current.settings();long seed=new java.security.SecureRandom().nextLong();
             var map=WorldGenerator.configured(seed,s.circles(),s.triangles(),s.squares(),s.spacing());
             int index=0;

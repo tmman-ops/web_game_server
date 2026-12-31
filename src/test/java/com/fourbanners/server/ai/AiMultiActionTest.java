@@ -390,8 +390,8 @@ class AiMultiActionTest extends IntegrationTestBase {
                 var a = new com.fourbanners.server.world.CityArmy();
                 a.id=java.util.UUID.randomUUID().toString(); a.leaderId="test-leader-"+i;
                 a.ownerId=""+bot; a.cityId=home; a.countryId=me.player().countryId(); a.type="INFANTRY";
-                a.slots=com.fourbanners.server.world.CityArmy.distribute(1,101);
-                a.food=16;
+                a.slots=com.fourbanners.server.world.CityArmy.distribute(1,500);
+                a.food=75;
                 jdbc.update("INSERT INTO army(id,user_id,leader_id,city_id,state) VALUES (?::uuid,?,?,?,?::jsonb)",
                         a.id,bot,a.leaderId,home,mapper.writeValueAsString(a));
             }
@@ -506,5 +506,84 @@ class AiMultiActionTest extends IntegrationTestBase {
         assertThat(after.player().money()).isEqualTo(before.player().money() - expectedSpend);
         JsonNode persisted = mapper.readTree(jdbc.queryForObject("SELECT plan::text FROM ai_decision WHERE id=?", String.class, decision));
         assertThat(persisted.at("/outcomes").findValuesAsText("status")).containsExactly("SUCCEEDED", "SUCCEEDED");
+    }
+
+    @Test
+    void nonSpecialistsBuildTechnologyResearchHigherTiersAndBuildWarehouseNearCapacity() throws Exception {
+        pilot.initializePopulation(1);
+        long bot = jdbc.queryForObject("SELECT user_id FROM ai_bot WHERE ordinal=1", Long.class);
+        jdbc.update("UPDATE ai_bot SET personality='BALANCED' WHERE user_id=?", bot);
+        var state = states.load(bot);
+        state.money = 50000;
+        var land = state.lands.getFirst();
+        land.wood = 500; land.iron = 500; land.food = 500;
+        land.buildings.clear();
+        land.buildings.add(new com.fourbanners.server.economy.PlayerState.Building(0, "MARKET", 1));
+        land.buildings.add(new com.fourbanners.server.economy.PlayerState.Building(1, "MARKET", 1));
+        land.buildings.add(new com.fourbanners.server.economy.PlayerState.Building(2, "MARKET", 1));
+        land.buildings.add(new com.fourbanners.server.economy.PlayerState.Building(3, "LUMBERYARD", 1));
+        land.buildings.add(new com.fourbanners.server.economy.PlayerState.Building(4, "LUMBERYARD", 1));
+        land.buildings.add(new com.fourbanners.server.economy.PlayerState.Building(5, "LUMBERYARD", 1));
+        land.buildings.add(new com.fourbanners.server.economy.PlayerState.Building(6, "LUMBERYARD", 1));
+        land.buildings.add(new com.fourbanners.server.economy.PlayerState.Building(7, "INFANTRY_BARRACKS", 1));
+        land.buildings.add(new com.fourbanners.server.economy.PlayerState.Building(8, "WAREHOUSE", 1));
+        states.save(bot, state);
+
+        var buildTechPlan = preview(bot);
+        assertThat(buildTechPlan.path("actions").findValuesAsText("type")).contains("TECHNOLOGY");
+
+        state = states.load(bot);
+        state.money = 50000;
+        land = state.lands.getFirst();
+        land.wood = 500; land.iron = 500; land.food = 500;
+        land.buildings.add(new com.fourbanners.server.economy.PlayerState.Building(9, "TECHNOLOGY", 1));
+        states.save(bot, state);
+
+        var inventPlan = preview(bot);
+        assertThat(inventPlan.path("actions").findValuesAsText("kind")).contains("INVENT");
+
+        state = states.load(bot);
+        land = state.lands.getFirst();
+        long cap = com.fourbanners.server.economy.Production.capacity(land, balances.current());
+        land.wood = cap;
+        land.iron = cap;
+        land.food = cap;
+        states.save(bot, state);
+        var warehousePlan = preview(bot);
+        assertThat(warehousePlan.path("actions").findValuesAsText("type")).contains("WAREHOUSE");
+    }
+
+    @Test
+    void crippledArmyReinforcesFromReservesOrDisbandsToFreeLeader() throws Exception {
+        pilot.initializePopulation(1);
+        long bot = jdbc.queryForObject("SELECT user_id FROM ai_bot WHERE ordinal=1", Long.class);
+        var state = states.load(bot);
+        var land = state.lands.getFirst();
+        economy.recruit(bot, land.cityId);
+        state = states.load(bot);
+        land = state.lands.getFirst();
+        state.money = 0; land.wood = 0; land.iron = 0; land.food = 200;
+        land.buildings.clear();
+        state.leaders.getFirst().leadership = 50;
+        land.soldiers.clear();
+        land.soldiers.add(new com.fourbanners.server.economy.PlayerState.SoldierStack("INFANTRY", 1, 600));
+        states.save(bot, state);
+        var army = armies.form(bot, new com.fourbanners.server.world.CityArmyService.Formation(
+                land.id, state.leaders.getFirst().id, "INFANTRY",
+                com.fourbanners.server.world.CityArmy.distribute(1, 200), 30L, 10, 10)).getFirst();
+
+        clock.advance(Duration.ofSeconds(1));
+        jdbc.update("UPDATE ai_bot SET next_decision_at=? WHERE user_id=?", Timestamp.from(clock.instant()), bot);
+        pilot.runDue(true);
+        var reinforced = armies.projectedOwn(bot).stream().filter(a -> a.id.equals(army.id)).findFirst().orElseThrow();
+        assertThat(reinforced.slots.stream().mapToLong(com.fourbanners.server.world.CityArmy.Slot::count).sum()).isEqualTo(600);
+
+        // Shrink below 500 with no matching reserves -> should DISBAND and free the leader
+        reinforced.slots = com.fourbanners.server.world.CityArmy.distribute(1, 100);
+        jdbc.update("UPDATE army SET state=?::jsonb WHERE id=?::uuid", mapper.writeValueAsString(reinforced), reinforced.id);
+        clock.advance(Duration.ofSeconds(1));
+        jdbc.update("UPDATE ai_bot SET next_decision_at=? WHERE user_id=?", Timestamp.from(clock.instant()), bot);
+        pilot.runDue(true);
+        assertThat(armies.projectedOwn(bot)).isEmpty();
     }
 }

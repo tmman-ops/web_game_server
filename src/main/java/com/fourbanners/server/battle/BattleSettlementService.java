@@ -18,10 +18,13 @@ public class BattleSettlementService {
     private final BalanceService balances;
     private final Clock clock;
     private final CityDefenseService defenses;
+    private final CountryRelationService relations;
     private final com.fasterxml.jackson.databind.ObjectMapper mapper;
     public BattleSettlementService(JdbcTemplate jdbc,CityArmyService armies,WorldService world,
-            PlayerStateStore players,BalanceService balances,Clock clock,com.fasterxml.jackson.databind.ObjectMapper mapper,CityDefenseService defenses) {
+            PlayerStateStore players,BalanceService balances,Clock clock,com.fasterxml.jackson.databind.ObjectMapper mapper,
+            CityDefenseService defenses,CountryRelationService relations) {
         this.defenses=defenses;
+        this.relations=relations;
         this.jdbc=jdbc;this.armies=armies;this.world=world;this.players=players;this.balances=balances;this.clock=clock;
         this.mapper=mapper;
     }
@@ -96,6 +99,7 @@ public class BattleSettlementService {
             jdbc.update("DELETE FROM city_garrison WHERE city_id=?",cityId);
         }
         defenses.battleEnded(cityId,captured);
+        relations.recordBattle(c.defenderCountryId, c.attackerCountryId, captured);
         for (CityArmy a : java.util.stream.Stream.concat(c.state.armies.stream(),c.state.pending.stream()).toList())
             if (!a.countryId.equals(winner) && a.ownerId != null) returnHome(a);
     }

@@ -702,7 +702,7 @@ public class CityArmyService {
         positions.add(GRID_CENTER * GRID_SIZE + GRID_CENTER);
         List<CityArmy> result = new ArrayList<>();
         int tier = city.multiplier() >= 3 ? 3 : city.multiplier() >= 1.5 ? 2 : 1;
-        int commandCount = tier == 3 ? 2500 : tier == 2 ? 1000 : 500;
+        int commandCount = tier == 3 ? 2000 : tier == 2 ? 1000 : 500;
         String[] types = {"INFANTRY", "CAVALRY", "ARCHER"};
         for (int i = 0; i < 11; i++) {
             CityArmy a = new CityArmy();

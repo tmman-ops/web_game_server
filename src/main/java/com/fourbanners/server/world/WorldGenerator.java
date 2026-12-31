@@ -168,7 +168,7 @@ public final class WorldGenerator {
     }
 
     private static int neutralSoldiers(double mult) {
-        return mult >= 3 ? 15000 : mult >= 1.5 ? 6000 : 2000;
+        return mult >= 3 ? 12000 : mult >= 1.5 ? 6000 : 2000;
     }
 
     /** Add 50 neutral settlements and alternate roads without moving cities or removing routes. */
