@@ -273,87 +273,33 @@ public class AiPilotService {
         java.util.Collections.shuffle(candidates, new Random(username.hashCode() ^ s.observedAt().toEpochMilli()));
         int deploying = (int)candidates.stream().filter(a -> a.destinationCityId != null).count();
         int quota = (candidates.size() + 1) / 2;
+        int participants = s.objective() == null ? 0 : armies.visibleAt(s.objective().cityId()).size()
+                + jdbc.queryForObject("SELECT count(*) FROM alliance_assignment WHERE order_id=? AND status IN ('PLANNED','MOVING','ARRIVED')", Integer.class, s.objective().id());
         Map<String, Long> supplyBudgets = new java.util.HashMap<>();
-        state.lands().forEach(l -> supplyBudgets.put(l.id(), l.food()));
+        Map<String, Long> disbandFoodPending = new java.util.HashMap<>();
+        Map<String, Long> soldierBudgets = new java.util.HashMap<>();
+        for (var l : state.lands()) {
+            supplyBudgets.put(l.id(), l.food());
+            for (var st : l.soldiers()) {
+                soldierBudgets.put(soldierKey(l.id(), st.type(), st.tier()), st.count());
+            }
+        }
         final String skipLandId = abandonedLandId;
         for (var army : candidates) {
             if (deploying >= quota || actions.size() >= MAX_ACTIONS) break;
             if (army.arrivesAt != null || army.destinationCityId != null) continue;
             var source = s.publicWorld().cities().stream().filter(c -> c.id().equals(army.cityId)).findFirst().orElse(null);
             if (source == null || source.battleActive() || !state.player().countryId().equals(source.countryId())) continue;
-            int participants = s.objective() == null ? 0 : armies.visibleAt(s.objective().cityId()).size()
-                    + jdbc.queryForObject("SELECT count(*) FROM alliance_assignment WHERE order_id=? AND status IN ('PLANNED','MOVING','ARRIVED')", Integer.class, s.objective().id());
             long desiredFood = (long)Math.ceil(AllianceAiService.targetFood(army, participants));
             long soldierCount = army.slots.stream().mapToLong(CityArmy.Slot::count).sum();
             var supplyLand = state.lands().stream().filter(l -> l.cityId().equals(army.cityId) && !l.id().equals(skipLandId)).findFirst().orElse(null);
             if (soldierCount < AllianceAiService.MIN_SOLDIERS) {
-                if (supplyLand != null) {
-                    var matching = supplyLand.soldiers().stream()
-                            .filter(st -> st.type().equals(army.type) && st.count() > 0)
-                            .sorted(java.util.Comparator.comparingInt(MeResponse.SoldierDto::tier).reversed())
-                            .toList();
-                    long matchingTotal = matching.stream().mapToLong(MeResponse.SoldierDto::count).sum();
-                    if (soldierCount + matchingTotal >= AllianceAiService.MIN_SOLDIERS) {
-                        List<CityArmy.Slot> newSlots = new ArrayList<>();
-                        long currentTotal = 0;
-                        long capacity = army.leadership * 20L;
-                        for (var sl : army.slots) {
-                            if (sl.count() > 0 && newSlots.size() < 5) {
-                                newSlots.add(sl);
-                                currentTotal += sl.count();
-                            }
-                        }
-                        for (var st : matching) {
-                            if (currentTotal >= capacity) break;
-                            long canAdd = Math.min(st.count(), capacity - currentTotal);
-                            int existingIdx = -1;
-                            for (int i = 0; i < newSlots.size(); i++) {
-                                if (newSlots.get(i).tier() == st.tier()) { existingIdx = i; break; }
-                            }
-                            if (existingIdx >= 0) {
-                                var prev = newSlots.get(existingIdx);
-                                newSlots.set(existingIdx, new CityArmy.Slot(prev.tier(), prev.count() + canAdd));
-                                currentTotal += canAdd;
-                            } else if (newSlots.size() < 5) {
-                                newSlots.add(new CityArmy.Slot(st.tier(), canAdd));
-                                currentTotal += canAdd;
-                            }
-                        }
-                        while (newSlots.size() < 5) newSlots.add(new CityArmy.Slot(1, 0));
-                        double fps = new com.fourbanners.server.battle.BattleEngine.Settings().foodPerSoldier;
-                        long targetFood = (long) Math.ceil(currentTotal * AllianceAiService.TARGET_FOOD_ROUNDS * fps);
-                        long availableFood = supplyBudgets.getOrDefault(supplyLand.id(), 0L) + (long) Math.floor(army.food);
-                        long nextFood = Math.min(targetFood, availableFood);
-                        if (currentTotal >= AllianceAiService.MIN_SOLDIERS && nextFood > 0) {
-                            List<Map<String, Object>> slotArgs = newSlots.stream()
-                                    .map(sl -> Map.<String, Object>of("tier", sl.tier(), "count", sl.count()))
-                                    .toList();
-                            actions.add(new Action("REINFORCE", "Reinforce crippled army from local reserves.",
-                                    Map.of("armyId", army.id, "landId", supplyLand.id(), "food", nextFood, "slots", slotArgs)));
-                            long foodDelta = nextFood - (long) Math.floor(army.food);
-                            if (foodDelta > 0) {
-                                supplyBudgets.compute(supplyLand.id(), (id, avail) -> Math.max(0L, avail - foodDelta));
-                            }
-                            continue;
-                        }
-                    }
-                    if (!threatened(s, source) && supplyBudgets.getOrDefault(supplyLand.id(), 0L) + army.food <= supplyLand.capacity()) {
-                        actions.add(new Action("DISBAND", "Disband crippled army under 500 soldiers to free its leader.",
-                                Map.of("armyId", army.id, "landId", supplyLand.id())));
-                        continue;
-                    }
-                } else if (!threatened(s, source)) {
-                    Set<String> ownLandCities = new HashSet<>();
-                    for (var l : state.lands()) {
-                        if (!l.id().equals(skipLandId)) ownLandCities.add(l.cityId());
-                    }
-                    String nextHop = nextHopToCities(s.publicWorld(), army.cityId, state.player().countryId(), ownLandCities);
-                    if (nextHop != null) {
-                        actions.add(new Action("MARCH", "Return crippled army to a friendly land to reinforce or disband.",
-                                Map.of("armyId", army.id, "targetCity", nextHop, "resupplyReturn", true)));
-                        deploying++;
-                        continue;
-                    }
+                Action crippledAction = planCrippledArmy(s, state, source, army, soldierCount, supplyLand,
+                        skipLandId, supplyBudgets, disbandFoodPending, soldierBudgets);
+                if (crippledAction != null) {
+                    actions.add(crippledAction);
+                    if ("MARCH".equals(crippledAction.kind())) deploying++;
+                    continue;
                 }
             }
             if (army.food < desiredFood && supplyLand != null) {
@@ -771,6 +717,102 @@ public class AiPilotService {
         if (markets < 3 && hasEmpty(occupied)) return BuildingType.MARKET;
         if (lumber < 4 && hasEmpty(occupied)) return BuildingType.LUMBERYARD;
         if (warehouses < 1 && land.capacity() < 5000 && hasEmpty(occupied)) return BuildingType.WAREHOUSE;
+        return null;
+    }
+
+    private static String soldierKey(String landId, String type, int tier) {
+        return landId + "\0" + type + "\0" + tier;
+    }
+
+    private Action planCrippledArmy(Snapshot s, MeResponse state, WorldService.CityDto source,
+                                    CityArmy army, long soldierCount, MeResponse.LandDto supplyLand,
+                                    String skipLandId, Map<String, Long> supplyBudgets,
+                                    Map<String, Long> disbandFoodPending, Map<String, Long> soldierBudgets) {
+        if (supplyLand != null) {
+            var matching = supplyLand.soldiers().stream()
+                    .filter(st -> st.type().equals(army.type))
+                    .map(st -> new MeResponse.SoldierDto(st.type(), st.tier(),
+                            soldierBudgets.getOrDefault(soldierKey(supplyLand.id(), st.type(), st.tier()), 0L)))
+                    .filter(st -> st.count() > 0)
+                    .sorted(java.util.Comparator.comparingInt(MeResponse.SoldierDto::tier).reversed())
+                    .toList();
+            long matchingTotal = matching.stream().mapToLong(MeResponse.SoldierDto::count).sum();
+            if (soldierCount + matchingTotal >= AllianceAiService.MIN_SOLDIERS) {
+                List<CityArmy.Slot> newSlots = new ArrayList<>();
+                Map<Integer, Long> drawn = new java.util.HashMap<>();
+                long currentTotal = 0;
+                long capacity = army.leadership * 20L;
+                for (var sl : army.slots) {
+                    if (sl.count() > 0 && newSlots.size() < 5) {
+                        newSlots.add(sl);
+                        currentTotal += sl.count();
+                    }
+                }
+                for (var st : matching) {
+                    if (currentTotal >= capacity) break;
+                    long canAdd = Math.min(st.count(), capacity - currentTotal);
+                    int existingIdx = -1;
+                    for (int i = 0; i < newSlots.size(); i++) {
+                        if (newSlots.get(i).tier() == st.tier()) { existingIdx = i; break; }
+                    }
+                    if (existingIdx >= 0) {
+                        var prev = newSlots.get(existingIdx);
+                        newSlots.set(existingIdx, new CityArmy.Slot(prev.tier(), prev.count() + canAdd));
+                        currentTotal += canAdd;
+                        drawn.merge(st.tier(), canAdd, Long::sum);
+                    } else if (newSlots.size() < 5) {
+                        newSlots.add(new CityArmy.Slot(st.tier(), canAdd));
+                        currentTotal += canAdd;
+                        drawn.merge(st.tier(), canAdd, Long::sum);
+                    }
+                }
+                while (newSlots.size() < 5) newSlots.add(new CityArmy.Slot(1, 0));
+                double fps = new com.fourbanners.server.battle.BattleEngine.Settings().foodPerSoldier;
+                long targetFood = (long) Math.ceil(currentTotal * AllianceAiService.TARGET_FOOD_ROUNDS * fps);
+                long landFood = supplyBudgets.getOrDefault(supplyLand.id(), 0L);
+                long pendingReturn = disbandFoodPending.getOrDefault(supplyLand.id(), 0L);
+                long armyFoodFloor = (long) Math.floor(army.food);
+                long nextFood = Math.min(targetFood, landFood + armyFoodFloor);
+                if (nextFood < armyFoodFloor && landFood + pendingReturn + (army.food - nextFood) > supplyLand.capacity()) {
+                    nextFood = armyFoodFloor;
+                }
+                if (currentTotal >= AllianceAiService.MIN_SOLDIERS && nextFood > 0) {
+                    List<Map<String, Object>> slotArgs = newSlots.stream()
+                            .map(sl -> Map.<String, Object>of("tier", sl.tier(), "count", sl.count()))
+                            .toList();
+                    drawn.forEach((tier, used) -> soldierBudgets.compute(
+                            soldierKey(supplyLand.id(), army.type, tier),
+                            (k, avail) -> Math.max(0L, (avail == null ? 0L : avail) - used)));
+                    long foodDelta = nextFood - armyFoodFloor;
+                    if (foodDelta > 0) {
+                        supplyBudgets.compute(supplyLand.id(), (id, avail) -> Math.max(0L, avail - foodDelta));
+                    } else if (foodDelta < 0) {
+                        disbandFoodPending.merge(supplyLand.id(), -foodDelta, Long::sum);
+                    }
+                    return new Action("REINFORCE", "Reinforce crippled army from local reserves.",
+                            Map.of("armyId", army.id, "landId", supplyLand.id(), "food", nextFood, "slots", slotArgs));
+                }
+            }
+            long projectedFood = supplyBudgets.getOrDefault(supplyLand.id(), 0L)
+                    + disbandFoodPending.getOrDefault(supplyLand.id(), 0L);
+            if (!threatened(s, source) && projectedFood + army.food <= supplyLand.capacity()) {
+                disbandFoodPending.merge(supplyLand.id(), (long) Math.ceil(army.food), Long::sum);
+                return new Action("DISBAND", "Disband crippled army under 500 soldiers to free its leader.",
+                        Map.of("armyId", army.id, "landId", supplyLand.id()));
+            }
+            return null;
+        }
+        if (!threatened(s, source)) {
+            Set<String> ownLandCities = new HashSet<>();
+            for (var l : state.lands()) {
+                if (!l.id().equals(skipLandId)) ownLandCities.add(l.cityId());
+            }
+            String nextHop = nextHopToCities(s.publicWorld(), army.cityId, state.player().countryId(), ownLandCities);
+            if (nextHop != null) {
+                return new Action("MARCH", "Return crippled army to a friendly land to reinforce or disband.",
+                        Map.of("armyId", army.id, "targetCity", nextHop, "resupplyReturn", true));
+            }
+        }
         return null;
     }
 

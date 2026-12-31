@@ -50,26 +50,56 @@ public class CountryRelationService {
         };
     }
 
+    private record Pair(String a, String b) {
+        String key() { return a + "\0" + b; }
+    }
+
+    private static Pair canonical(String country1, String country2) {
+        return country1.compareTo(country2) < 0 ? new Pair(country1, country2) : new Pair(country2, country1);
+    }
+
+    private static boolean isPlayableCountryPair(String country1, String country2) {
+        return country1 != null && country2 != null && !country1.equals(country2)
+                && !"neutral".equals(country1) && !"neutral".equals(country2);
+    }
+
     public int rawScore(String country1, String country2) {
-        if (country1 == null || country2 == null || country1.equals(country2)
-                || "neutral".equals(country1) || "neutral".equals(country2)) {
+        if (!isPlayableCountryPair(country1, country2)) {
             return 0;
         }
-        String a = country1.compareTo(country2) < 0 ? country1 : country2;
-        String b = country1.compareTo(country2) < 0 ? country2 : country1;
+        Pair p = canonical(country1, country2);
         var rows = jdbc.queryForList(
                 "SELECT score FROM country_relation WHERE country_a = ? AND country_b = ?",
-                Integer.class, a, b);
+                Integer.class, p.a(), p.b());
         return rows.isEmpty() ? 0 : rows.getFirst();
+    }
+
+    /** Loads all persisted pair scores in a single query (at most 6 rows for 4 countries). */
+    public Map<String, Integer> rawScoresSnapshot() {
+        Map<String, Integer> scores = new HashMap<>();
+        jdbc.query("SELECT country_a, country_b, score FROM country_relation", rs -> {
+            scores.put(rs.getString(1) + "\0" + rs.getString(2), rs.getInt(3));
+        });
+        return scores;
     }
 
     /** Effective score incorporating public strategic pressure from city counts. */
     public int effectiveScore(String viewerCountry, String targetCountry, Map<String, Integer> cityCounts) {
-        if (viewerCountry == null || targetCountry == null || viewerCountry.equals(targetCountry)
-                || "neutral".equals(targetCountry)) {
+        return effectiveScore(viewerCountry, targetCountry, cityCounts, null);
+    }
+
+    /**
+     * Effective score using a pre-loaded {@link #rawScoresSnapshot()} map so callers iterating
+     * over many target cities execute zero database queries per city.
+     */
+    public int effectiveScore(String viewerCountry, String targetCountry,
+                              Map<String, Integer> cityCounts, Map<String, Integer> rawScores) {
+        if (!isPlayableCountryPair(viewerCountry, targetCountry)) {
             return 0;
         }
-        int score = rawScore(viewerCountry, targetCountry);
+        int score = rawScores == null
+                ? rawScore(viewerCountry, targetCountry)
+                : rawScores.getOrDefault(canonical(viewerCountry, targetCountry).key(), 0);
         int targetCities = cityCounts.getOrDefault(targetCountry, 0);
         int viewerCities = cityCounts.getOrDefault(viewerCountry, 0);
         int maxCities = cityCounts.values().stream().mapToInt(Integer::intValue).max().orElse(0);
@@ -84,9 +114,7 @@ public class CountryRelationService {
 
     /** Records a finished country-vs-country battle (and optional capture) in the current transaction. */
     public void recordBattle(String defenderCountry, String attackerCountry, boolean captured) {
-        if (defenderCountry == null || attackerCountry == null
-                || defenderCountry.equals(attackerCountry)
-                || "neutral".equals(defenderCountry) || "neutral".equals(attackerCountry)) {
+        if (!isPlayableCountryPair(defenderCountry, attackerCountry)) {
             return;
         }
         int delta = BATTLE_PENALTY + (captured ? CAPTURE_PENALTY : 0);
@@ -94,16 +122,16 @@ public class CountryRelationService {
     }
 
     public void adjustDelta(String country1, String country2, int delta) {
+        if (!isPlayableCountryPair(country1, country2)) return;
         Integer valid = jdbc.queryForObject("SELECT count(*) FROM country WHERE id IN (?, ?)", Integer.class, country1, country2);
         if (valid == null || valid != 2) return;
-        String a = country1.compareTo(country2) < 0 ? country1 : country2;
-        String b = country1.compareTo(country2) < 0 ? country2 : country1;
+        Pair p = canonical(country1, country2);
         Timestamp now = Timestamp.from(clock.instant());
         int initial = Math.max(-100, Math.min(100, delta));
         jdbc.update("INSERT INTO country_relation (country_a, country_b, score, updated_at) VALUES (?, ?, ?, ?) "
                         + "ON CONFLICT (country_a, country_b) DO UPDATE SET "
                         + "score = GREATEST(-100, LEAST(100, country_relation.score + ?)), updated_at = ?",
-                a, b, initial, now, delta, now);
+                p.a(), p.b(), initial, now, delta, now);
     }
 
     public RelationDto setScore(String country1, String country2, int score) {
@@ -117,13 +145,12 @@ public class CountryRelationService {
         if (valid.size() != 2) {
             throw ApiException.notFound("COUNTRY_NOT_FOUND", "Country not found.");
         }
-        String a = country1.compareTo(country2) < 0 ? country1 : country2;
-        String b = country1.compareTo(country2) < 0 ? country2 : country1;
+        Pair p = canonical(country1, country2);
         Timestamp now = Timestamp.from(clock.instant());
         jdbc.update("INSERT INTO country_relation (country_a, country_b, score, updated_at) VALUES (?, ?, ?, ?) "
                         + "ON CONFLICT (country_a, country_b) DO UPDATE SET score = EXCLUDED.score, updated_at = EXCLUDED.updated_at",
-                a, b, score, now);
-        return new RelationDto(a, b, score, stance(score), now.toInstant().toString());
+                p.a(), p.b(), score, now);
+        return new RelationDto(p.a(), p.b(), score, stance(score), now.toInstant().toString());
     }
 
     /** Returns every pair of countries with its persisted score (defaulting to 0 / NEUTRAL). */
