@@ -135,8 +135,8 @@ class AllianceTest {
         assertThat(alliances.latest(group)).isNull();
         clock.advance(Duration.ofSeconds(1));ai.tick();
         assertThat(alliances.latest(group).status()).isEqualTo("ACTIVE");
-        // A long-running objective is retained at the next deadline, not replaced.
-        alliances.issue(leader,group,new AllianceService.Request("DEFEND",home,clock.instant().plusSeconds(7200),3));
+        // A long-running ATTACK objective is retained at the next deadline, not replaced.
+        alliances.issue(leader,group,new AllianceService.Request("ATTACK",target,clock.instant().plusSeconds(7200),3));
         long order=alliances.latest(group).id();
         clock.advance(Duration.ofMinutes(30));ai.tick();
         assertThat(alliances.latest(group).id()).isEqualTo(order);
@@ -291,7 +291,9 @@ class AllianceTest {
 
     @Test void aiLeaderPolicyDependsOnPersonalityAndPreservesExistingMembers() {
         long leader=bot();alliances.transfer(user,group,leader);socialBot(leader,1,"TACTICIAN");
-        jdbc.update("UPDATE player_state SET state=jsonb_set(state,'{kills}','15000') WHERE user_id=?",leader);
+        long candidate=bot();
+        alliances.leave(candidate);
+        jdbc.update("UPDATE player_state SET state=jsonb_set(state,'{kills}','15000') WHERE user_id IN (?,?)",leader,candidate);
         ai.tick();
         assertThat(alliances.group(group).minimumLevel()).isEqualTo(3);
         assertThat(alliances.group(group).inviteOnly()).isTrue();
@@ -355,8 +357,8 @@ class AllianceTest {
         for(int i=0;i<5;i++){army(loyal,"INFANTRY",500);army(merchant,"INFANTRY",500);}
         order("ATTACK",target);ai.tick();
         var responses=alliances.detail(user,group).responses();
-        assertThat(responses).anySatisfy(r->{assertThat(r.userId()).isEqualTo(loyal);assertThat(r.committed()).isEqualTo(4);});
-        assertThat(responses).anySatisfy(r->{assertThat(r.userId()).isEqualTo(merchant);assertThat(r.committed()).isEqualTo(2);});
+        assertThat(responses).anySatisfy(r->{assertThat(r.userId()).isEqualTo(loyal);assertThat(r.committed()).isEqualTo(5);});
+        assertThat(responses).anySatisfy(r->{assertThat(r.userId()).isEqualTo(merchant);assertThat(r.committed()).isEqualTo(3);});
     }
     @Test void partialParticipationAndDifferentSpeedsArriveTogetherWithoutMovingHumans() throws Exception {
         long strong=bot(), weak=bot();
@@ -440,7 +442,7 @@ class AllianceTest {
         alliances.cancel(user,group);alliances.transfer(user,group,leader);ai.tick();
         assertThat(alliances.latest(group).status()).isEqualTo("ACTIVE");
         assertThat(alliances.latest(group).kind()).isEqualTo("ATTACK");
-        assertThat(world.city(alliances.latest(group).cityId()).countryId()).isNull();
+        assertThat(world.city(alliances.latest(group).cityId()).countryId()).isNotEqualTo(country);
         assertThat(client.post("/api/alliances/"+group+"/cancel",Map.of()).code()).isEqualTo("LEADER_ONLY");
     }
 
@@ -503,5 +505,84 @@ class AllianceTest {
         } finally {
             jdbc.update("DELETE FROM battle WHERE city_id=?", home);
         }
+    }
+
+    @Test void allianceAttacksWarEnemyCountryWithLowerBar() throws Exception {
+        long leader = bot();
+        alliances.transfer(user, group, leader);
+        String enemyCountry = world.world().countries().stream().map(WorldService.CountryDto::id)
+                .filter(id -> !id.equals(country)).findFirst().orElseThrow();
+        long enemyOwner = auth.registerBot(uniqueName("warbot")).userId();
+        bots.add(enemyOwner);
+        jdbc.update("UPDATE player_state SET country_id=? WHERE user_id=?", enemyCountry, enemyOwner);
+        jdbc.update("UPDATE city SET country_id=? WHERE id=?", enemyCountry, target);
+        jdbc.update("DELETE FROM city_garrison WHERE city_id=?", target);
+        String a = country.compareTo(enemyCountry) < 0 ? country : enemyCountry;
+        String b = country.compareTo(enemyCountry) < 0 ? enemyCountry : country;
+        jdbc.update("INSERT INTO country_relation(country_a,country_b,score) VALUES (?,?,?) "
+                + "ON CONFLICT(country_a,country_b) DO UPDATE SET score=EXCLUDED.score", a, b, -80);
+        // Place one enemy army at target and one slightly stronger bot army at home (meets WAR 1.05x, below FRIENDLY 1.65x).
+        var enemyArmy = BattleEngineTest.army("war-def-1", enemyCountry, 10, 2, 180, 180, 180, 180, 180);
+        enemyArmy.cityId = target;
+        enemyArmy.ownerId = "" + enemyOwner;
+        jdbc.update("INSERT INTO army(id,user_id,leader_id,city_id,state) VALUES (?::uuid,?,'enemy-ldr',?,?::jsonb)",
+                UUID.randomUUID().toString(), enemyOwner, target, mapper.writeValueAsString(enemyArmy));
+        army(leader, "INFANTRY", 1000);
+        ai.tick();
+        var latest = alliances.latest(group);
+        assertThat(latest).isNotNull();
+        assertThat(latest.kind()).isEqualTo("ATTACK");
+        assertThat(latest.cityId()).isEqualTo(target);
+        assertThat(latest.priority()).isEqualTo(4);
+    }
+
+    @Test void reactiveDefenseIssuesConcurrentOrderWhileAttackActive() throws Exception {
+        long leader = bot();
+        alliances.transfer(user, group, leader);
+        army(leader, "INFANTRY", 1000);
+        // Pick a second friendly city connected to home so the army at home is not trapped in combat.
+        String threatenedCity = world.world().routes().stream()
+                .map(r -> r.from().equals(home) ? r.to() : r.to().equals(home) ? r.from() : null)
+                .filter(id -> id != null && !id.equals(target) && country.equals(world.city(id).countryId()))
+                .findFirst().orElseThrow();
+        // Issue an active ATTACK order first.
+        alliances.issue(leader, group, new AllianceService.Request("ATTACK", target, clock.instant().plusSeconds(3600), 3));
+        long attackOrderId = alliances.latest(group).id();
+        // First tick commits the initial attacker; then a second idle army arrives as a reserve.
+        ai.tick();
+        long defender = bot();
+        army(defender, "INFANTRY", 1000);
+        // Now threaten the adjacent friendly city with an active battle.
+        jdbc.update("INSERT INTO battle(city_id,status,checkpoint,next_action_at) VALUES (?,'RUNNING','{}'::jsonb,?)",
+                threatenedCity, java.sql.Timestamp.from(clock.instant().plusSeconds(3600)));
+        try {
+            clock.advance(Duration.ofSeconds(31));
+            ai.tick();
+            var active = alliances.orders(group).stream().filter(o -> o.status().equals("ACTIVE")).toList();
+            assertThat(active).anySatisfy(o -> assertThat(o.id()).isEqualTo(attackOrderId));
+            assertThat(active).anySatisfy(o -> {
+                assertThat(o.kind()).isIn("DEFEND", "ASSEMBLE");
+                assertThat(o.priority()).isEqualTo(5);
+            });
+        } finally {
+            jdbc.update("DELETE FROM battle WHERE city_id=?", threatenedCity);
+        }
+    }
+
+    @Test void nearbyHumanArmyCountsTowardAttackThresholdWithoutMoving() throws Exception {
+        long member = bot();
+        // Bot alone has 600 soldiers vs 1000 neutral defenders; adjacent human army has 1000 soldiers.
+        army(member, "INFANTRY", 600);
+        var humanArmy = army(user, "INFANTRY", 1000);
+        jdbc.update("UPDATE city SET country_id=null WHERE id=?", target);
+        var guard = BattleEngineTest.army("near-guard-1", "neutral", 10, 2, 200, 200, 200, 200, 200);
+        guard.cityId = target;
+        jdbc.update("INSERT INTO city_garrison(city_id,armies) VALUES (?,?::jsonb) "
+                + "ON CONFLICT(city_id) DO UPDATE SET armies=EXCLUDED.armies", target, mapper.writeValueAsString(List.of(guard)));
+        order("ATTACK", target);
+        ai.tick();
+        var detail = alliances.detail(user, group);
+        assertThat(detail.assignments()).anySatisfy(a -> assertThat(a.userId()).isEqualTo(member));
+        assertThat(detail.assignments()).noneSatisfy(a -> assertThat(a.armyId()).isEqualTo(humanArmy.id));
     }
 }

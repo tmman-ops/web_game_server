@@ -71,14 +71,17 @@ public class AiPilotService {
     private final java.util.concurrent.ExecutorService workers;
     private final com.fourbanners.server.alliance.AllianceService alliances;
     private final com.fourbanners.server.world.CityDefenseService defenses;
+    private final com.fourbanners.server.world.CountryRelationService relations;
 
     public AiPilotService(JdbcTemplate jdbc, AuthService auth, EconomyService economy, CityArmyService armies,
                           WorldService world, BalanceService balances, ObjectMapper mapper, Clock clock,
                           TransactionTemplate tx, PlatformTransactionManager transactionManager,
                           com.fourbanners.server.alliance.AllianceService alliances,
                           @org.springframework.beans.factory.annotation.Qualifier("aiWorkers") java.util.concurrent.ExecutorService workers,
-                          com.fourbanners.server.world.CityDefenseService defenses) {
+                          com.fourbanners.server.world.CityDefenseService defenses,
+                          com.fourbanners.server.world.CountryRelationService relations) {
         this.defenses=defenses;
+        this.relations=relations;
         this.workers=workers;
         this.alliances=alliances;
         this.jdbc = jdbc; this.auth = auth; this.economy = economy; this.armies = armies;
@@ -275,6 +278,8 @@ public class AiPilotService {
         int quota = (candidates.size() + 1) / 2;
         int participants = s.objective() == null ? 0 : armies.visibleAt(s.objective().cityId()).size()
                 + jdbc.queryForObject("SELECT count(*) FROM alliance_assignment WHERE order_id=? AND status IN ('PLANNED','MOVING','ARRIVED')", Integer.class, s.objective().id());
+        Map<String, Integer> cityCounts = AllianceAiService.cityCounts(s.publicWorld());
+        Map<String, Integer> rawScores = null;
         Map<String, Long> supplyBudgets = new java.util.HashMap<>();
         Map<String, Long> disbandFoodPending = new java.util.HashMap<>();
         Map<String, Long> soldierBudgets = new java.util.HashMap<>();
@@ -331,7 +336,8 @@ public class AiPilotService {
                 }
                 continue;
             }
-            var independent=independentAction(s,army,personality);
+            if (rawScores == null) rawScores = relations.rawScoresSnapshot();
+            var independent=independentAction(s,army,personality,cityCounts,rawScores);
             if(independent!=null) { actions.add(independent); deploying++; continue; }
             // Alliance members keep unused reserves nearby rather than randomly roaming.
             if(s.allianceId()!=null) continue;
@@ -619,7 +625,8 @@ public class AiPilotService {
         return hop;
     }
 
-    private Action independentAction(Snapshot s,CityArmy army,AiPersonality personality) {
+    private Action independentAction(Snapshot s, CityArmy army, AiPersonality personality,
+                                     Map<String, Integer> cityCounts, Map<String, Integer> rawScores) {
         long count=army.slots.stream().mapToLong(CityArmy.Slot::count).sum();
         double food=AllianceAiService.requiredFood(army, 1);
         if(count<AllianceAiService.MIN_SOLDIERS || army.food<food) return null;
@@ -629,15 +636,69 @@ public class AiPilotService {
         var defence=neighbours.stream().filter(c->country.equals(c.countryId())&&threatened(s,c))
                 .max(java.util.Comparator.comparingDouble(WorldService.CityDto::multiplier));
         if(defence.isPresent()) return new Action("MARCH","Independently reinforce a publicly threatened friendly city.",Map.of("armyId",army.id,"targetCity",defence.get().id()));
-        // Neutral garrisons are public. Do not inspect hidden enemy-country troop counts.
-        for(var target:neighbours.stream().sorted(java.util.Comparator.comparingDouble(WorldService.CityDto::multiplier).reversed()).toList()) if(target.countryId()==null&&!target.battleActive()) {
+        // Multi-hop (up to 3 hops) reinforcement toward publicly threatened friendly cities.
+        var multiHopTargets = s.publicWorld().cities().stream()
+                .filter(c -> country.equals(c.countryId()) && !c.id().equals(army.cityId) && threatened(s, c))
+                .sorted(java.util.Comparator.comparingDouble(WorldService.CityDto::multiplier).reversed())
+                .map(WorldService.CityDto::id).collect(java.util.stream.Collectors.toSet());
+        if (!multiHopTargets.isEmpty()) {
+            String nextHop = nextHopWithin(s.publicWorld(), army.cityId, country, multiHopTargets, 3);
+            if (nextHop != null) {
+                return new Action("MARCH", "Reinforce a threatened friendly city within 3 hops.", Map.of("armyId", army.id, "targetCity", nextHop));
+            }
+        }
+        // Opportunistic solo attacks against publicly visible neutral or enemy-country garrisons.
+        var combat = balances.current().combat().settings();
+        for(var target:neighbours.stream()
+                .filter(c -> !country.equals(c.countryId()) && !c.battleActive())
+                .sorted(java.util.Comparator.comparingDouble(WorldService.CityDto::multiplier).reversed()).toList()) {
             var defenders=armies.visibleAt(target.id());
             if (army.food < AllianceAiService.requiredFood(army, defenders.size()+1)) continue;
-            var combat=balances.current().combat().settings();
             double enemy=AllianceAiService.defendingStrength(defenders,defenses.status(target.id()),combat);
-            boolean contested=s.publicMovements().stream().anyMatch(m->target.id().equals(m.destinationCityId())&&!country.equals(m.countryId()));
-            if(!contested && AllianceAiService.effective(army,defenders,combat)>=enemy*1.3*personality.caution)
-                return new Action("ATTACK","Independent attack: sufficient strength and food against a visible neutral garrison.",Map.of("armyId",army.id,"targetCity",target.id()));
+            boolean contested=s.publicMovements().stream().anyMatch(m->target.id().equals(m.destinationCityId)&&!country.equals(m.countryId));
+            double bar = target.countryId() == null
+                    ? AllianceAiService.NEUTRAL_ATTACK_BAR
+                    : com.fourbanners.server.world.CountryRelationService.attackBar(
+                            relations.effectiveScore(country, target.countryId(), cityCounts, rawScores));
+            if(!contested && AllianceAiService.effective(army,defenders,combat)>=enemy*bar*personality.caution) {
+                String reason = target.countryId() == null
+                        ? "Independent attack: sufficient strength and food against a visible neutral garrison."
+                        : "Independent attack: sufficient strength and food against a rival country city.";
+                return new Action("ATTACK", reason, Map.of("armyId", army.id, "targetCity", target.id()));
+            }
+        }
+        return null;
+    }
+
+    private static String nextHopWithin(WorldService.WorldDto map, String from, String countryId, Set<String> targets, int maxHops) {
+        if (targets.isEmpty() || targets.contains(from)) return null;
+        Map<String, List<String>> adj = new java.util.HashMap<>();
+        for (var r : map.routes()) {
+            adj.computeIfAbsent(r.from(), k -> new ArrayList<>()).add(r.to());
+            adj.computeIfAbsent(r.to(), k -> new ArrayList<>()).add(r.from());
+        }
+        Set<String> passable = new HashSet<>();
+        for (var c : map.cities()) {
+            if (countryId.equals(c.countryId()) && !c.battleActive()) passable.add(c.id());
+        }
+        Map<String, String> firstHop = new java.util.HashMap<>();
+        Map<String, Integer> dist = new java.util.HashMap<>();
+        java.util.ArrayDeque<String> q = new java.util.ArrayDeque<>();
+        dist.put(from, 0);
+        q.add(from);
+        while (!q.isEmpty()) {
+            String cur = q.remove();
+            int d = dist.get(cur);
+            if (d >= maxHops) continue;
+            for (String next : adj.getOrDefault(cur, List.of())) {
+                if (dist.containsKey(next)) continue;
+                String hop = d == 0 ? next : firstHop.get(cur);
+                if (targets.contains(next)) return hop;
+                if (!passable.contains(next)) continue;
+                dist.put(next, d + 1);
+                firstHop.put(next, hop);
+                q.add(next);
+            }
         }
         return null;
     }
