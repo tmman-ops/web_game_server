@@ -20,7 +20,14 @@ public class AllianceAiService {
     public static final double NEUTRAL_ATTACK_BAR = 1.10;
     public static final double INCOMING_HOSTILE_MARGIN = 1.15;
     public static final double IMMEDIATE_DEFEND_RATIO = 0.65;
+    public static final int SOLO_DEFENSE_MAX_HOPS = 3;
     private static final int MAX_CONCURRENT_DEFENSE_ORDERS = 2;
+    private static final int OPEN_RECRUIT_MIN_MEMBERS = 4;
+    private static final double WAR_RANK_BONUS = 45.0;
+    private static final double HOSTILE_RANK_BONUS = 25.0;
+    private static final double NEUTRAL_COUNTRY_RANK_BONUS = 10.0;
+    private static final double FRIENDLY_RANK_PENALTY = -15.0;
+    private static final double WEAK_TARGET_RANK_BONUS = 20.0;
     private static final Duration DEFENSE_CHECK_INTERVAL = Duration.ofSeconds(30);
     static double requiredFood(CityArmy army, int participatingArmies) {
         return foodPerRound(army) * (participatingArmies >= 40 ? TARGET_FOOD_ROUNDS : 10);
@@ -47,6 +54,7 @@ public class AllianceAiService {
     private final CityDefenseService defenses;
     private final CountryRelationService relations;
     private final java.util.concurrent.ConcurrentHashMap<Long, Instant> nextDefenseCheck = new java.util.concurrent.ConcurrentHashMap<>();
+    private volatile Instant nextGlobalDefenseScan = Instant.EPOCH;
     public AllianceAiService(JdbcTemplate jdbc,AllianceService alliances,CityArmyService armies,WorldService world,
                              BalanceService balances,ObjectMapper mapper,Clock clock,PlatformTransactionManager tm,
                              CityDefenseService defenses,CountryRelationService relations) {
@@ -66,41 +74,52 @@ public class AllianceAiService {
         }
         Set<Long> handledOrders = new HashSet<>();
         Instant now = clock.instant();
-        // Fast reactive defense check (runs BEFORE active-order reviews so Priority 5 defense
-        // claims uncommitted idle armies before lower-priority ATTACK orders).
-        // Short-circuit completely when no city on the map is in battle or under visible attack.
-        var publicMap = world.world();
-        var publicMoves = armies.publicMovements();
-        boolean anyThreatOnMap = false;
-        for (var c : publicMap.cities()) {
-            if (c.battleActive()) { anyThreatOnMap = true; break; }
-        }
-        if (!anyThreatOnMap && !publicMoves.isEmpty()) {
-            Map<String, String> ownerByCity = new HashMap<>(publicMap.cities().size() * 2);
-            for (var c : publicMap.cities()) ownerByCity.put(c.id(), c.countryId());
-            for (var m : publicMoves) {
-                String destOwner = ownerByCity.get(m.destinationCityId);
-                if (destOwner != null && !destOwner.equals(m.countryId)) { anyThreatOnMap = true; break; }
+        // Fast reactive defense check (throttled to 30s globally so idle ticks never poll publicMovements).
+        // Runs BEFORE active-order reviews so Priority 5 defense claims idle armies before ATTACK orders.
+        if (!now.isBefore(nextGlobalDefenseScan)) {
+            nextGlobalDefenseScan = now.plus(DEFENSE_CHECK_INTERVAL);
+            var publicMap = world.world();
+            var publicMoves = armies.publicMovements();
+            Set<String> threatenedCountries = new HashSet<>();
+            Map<String, String> ownerByCity = null;
+            for (var c : publicMap.cities()) {
+                if (c.battleActive() && c.countryId() != null) threatenedCountries.add(c.countryId());
             }
-        }
-        if (anyThreatOnMap) {
-            List<Long> aiAlliances = jdbc.queryForList(
-                    "SELECT a.id FROM alliance a JOIN game_user u ON u.id=a.leader_id WHERE u.is_bot ORDER BY a.id", Long.class);
-            for (long id : aiAlliances) {
-                Instant due = nextDefenseCheck.getOrDefault(id, Instant.EPOCH);
-                if (now.isBefore(due)) continue;
-                nextDefenseCheck.put(id, now.plus(DEFENSE_CHECK_INTERVAL));
-                boolean[] issuedDefense = {false};
-                runUnit("defend:" + id, () -> {
-                    balances.current();
-                    armies.lockCommands();
-                    var group = alliances.group(id);
-                    if (reactToThreats(group) != null) {
-                        issuedDefense[0] = true;
-                        processActiveOrders(group);
-                    }
-                });
-                if (issuedDefense[0]) handledOrders.add(id);
+            if (!publicMoves.isEmpty()) {
+                ownerByCity = new HashMap<>(publicMap.cities().size() * 2);
+                for (var c : publicMap.cities()) ownerByCity.put(c.id(), c.countryId());
+                for (var m : publicMoves) {
+                    String destOwner = ownerByCity.get(m.destinationCityId);
+                    if (destOwner != null && !destOwner.equals(m.countryId)) threatenedCountries.add(destOwner);
+                }
+            }
+            if (!threatenedCountries.isEmpty()) {
+                String placeholders = String.join(",", Collections.nCopies(threatenedCountries.size(), "?"));
+                List<Object> args = new ArrayList<>(threatenedCountries);
+                List<Long> aiAlliances = jdbc.queryForList(
+                        "SELECT a.id FROM alliance a JOIN game_user u ON u.id=a.leader_id "
+                                + "WHERE u.is_bot AND a.country_id IN (" + placeholders + ") ORDER BY a.id",
+                        Long.class, args.toArray());
+                Set<Long> liveIds = new HashSet<>(aiAlliances);
+                nextDefenseCheck.keySet().removeIf(k -> !liveIds.contains(k));
+                for (long id : aiAlliances) {
+                    Instant due = nextDefenseCheck.getOrDefault(id, Instant.EPOCH);
+                    if (now.isBefore(due)) continue;
+                    nextDefenseCheck.put(id, now.plus(DEFENSE_CHECK_INTERVAL));
+                    boolean[] issuedDefense = {false};
+                    runUnit("defend:" + id, () -> {
+                        balances.current();
+                        armies.lockCommands();
+                        var group = alliances.group(id);
+                        if (reactToThreats(group) != null) {
+                            issuedDefense[0] = true;
+                            processActiveOrders(group);
+                        }
+                    });
+                    if (issuedDefense[0]) handledOrders.add(id);
+                }
+            } else if (!nextDefenseCheck.isEmpty()) {
+                nextDefenseCheck.clear();
             }
         }
         for(long id:jdbc.queryForList("SELECT DISTINCT alliance_id FROM alliance_order WHERE status='ACTIVE' ORDER BY alliance_id",Long.class)) {
@@ -286,7 +305,7 @@ public class AllianceAiService {
             }
         }
         // Prevent small invite-only alliances from staying permanently stuck when no unaffiliated bots remain.
-        if (inviteOnly && group.members() < 4 && places > 0 && invited == 0) {
+        if (inviteOnly && group.members() < OPEN_RECRUIT_MIN_MEMBERS && places > 0 && invited == 0) {
             Integer pending = jdbc.queryForObject("SELECT count(*) FROM alliance_invitation WHERE alliance_id=?", Integer.class, group.id());
             if (pending == null || pending == 0) {
                 inviteOnly = false;
@@ -386,8 +405,10 @@ public class AllianceAiService {
         long activeDefenses = active.stream().filter(o -> o.kind().equals("DEFEND") || o.kind().equals("ASSEMBLE")).count();
         if (activeDefenses >= MAX_CONCURRENT_DEFENSE_ORDERS) return null;
         Set<String> coveredCities = new HashSet<>();
+        Set<String> coveredAssembleCities = new HashSet<>();
         for (var o : active) {
             if (o.kind().equals("DEFEND") || o.kind().equals("ASSEMBLE")) coveredCities.add(o.cityId());
+            if (o.kind().equals("ASSEMBLE")) coveredAssembleCities.add(o.cityId());
         }
         var map = world.world();
         var movements = armies.publicMovements();
@@ -456,7 +477,9 @@ public class AllianceAiService {
                 return "Issued concurrent DEFEND order for " + city.id() + ".";
             }
             // Branch B: group up at the safest adjacent friendly city to concentrate and retake.
-            String staging = adj.getOrDefault(city.id(), List.of()).stream()
+            List<String> neighbors = adj.getOrDefault(city.id(), List.of());
+            if (neighbors.stream().anyMatch(coveredAssembleCities::contains)) continue;
+            String staging = neighbors.stream()
                     .filter(n -> friendlyCities.contains(n) && !coveredCities.contains(n) && !incomingByCity.containsKey(n))
                     .max(Comparator.comparingInt(n -> adj.getOrDefault(n, List.of()).size()))
                     .orElse(null);
@@ -557,9 +580,12 @@ public class AllianceAiService {
                 if (c.countryId() != null) {
                     int eff = relations.effectiveScore(g.countryId(), c.countryId(), cityCounts, rawScores);
                     String stance = CountryRelationService.stance(eff);
-                    diplomacyBonus = "WAR".equals(stance) ? 45 : "HOSTILE".equals(stance) ? 25 : "NEUTRAL".equals(stance) ? 10 : -15;
+                    diplomacyBonus = "WAR".equals(stance) ? WAR_RANK_BONUS
+                            : "HOSTILE".equals(stance) ? HOSTILE_RANK_BONUS
+                            : "NEUTRAL".equals(stance) ? NEUTRAL_COUNTRY_RANK_BONUS
+                            : FRIENDLY_RANK_PENALTY;
                     int targetCities = cityCounts.getOrDefault(c.countryId(), 0);
-                    if (targetCities > 0 && targetCities <= 4) diplomacyBonus += 20;
+                    if (targetCities > 0 && targetCities <= 4) diplomacyBonus += WEAK_TARGET_RANK_BONUS;
                 }
                 double rankScore = c.multiplier() * 100.0 + diplomacyBonus + advantage * 10.0 - minHops * 5.0;
                 if (best == null || rankScore > best.rankScore()
@@ -822,7 +848,7 @@ public class AllianceAiService {
         jdbc.update("UPDATE alliance_order SET status=?,reason=? WHERE id=?",status,reason,o.id());
         jdbc.update("UPDATE alliance_assignment SET status='CANCELLED',reason=? WHERE order_id=? AND status IN ('PLANNED','MOVING')",reason,o.id());
     }
-    private static Map<String, List<String>> adjacency(WorldService.WorldDto map) {
+    static Map<String, List<String>> adjacency(WorldService.WorldDto map) {
         Map<String, List<String>> adj = new HashMap<>(map.cities().size() * 2);
         for (var r : map.routes()) {
             adj.computeIfAbsent(r.from(), k -> new ArrayList<>()).add(r.to());

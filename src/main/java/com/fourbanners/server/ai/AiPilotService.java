@@ -642,9 +642,9 @@ public class AiPilotService {
                 .sorted(java.util.Comparator.comparingDouble(WorldService.CityDto::multiplier).reversed())
                 .map(WorldService.CityDto::id).collect(java.util.stream.Collectors.toSet());
         if (!multiHopTargets.isEmpty()) {
-            String nextHop = nextHopWithin(s.publicWorld(), army.cityId, country, multiHopTargets, 3);
+            String nextHop = nextHopWithin(s.publicWorld(), army.cityId, country, multiHopTargets, AllianceAiService.SOLO_DEFENSE_MAX_HOPS);
             if (nextHop != null) {
-                return new Action("MARCH", "Reinforce a threatened friendly city within 3 hops.", Map.of("armyId", army.id, "targetCity", nextHop));
+                return new Action("MARCH", "Reinforce a threatened friendly city within " + AllianceAiService.SOLO_DEFENSE_MAX_HOPS + " hops.", Map.of("armyId", army.id, "targetCity", nextHop));
             }
         }
         // Opportunistic solo attacks against publicly visible neutral or enemy-country garrisons.
@@ -672,11 +672,7 @@ public class AiPilotService {
 
     private static String nextHopWithin(WorldService.WorldDto map, String from, String countryId, Set<String> targets, int maxHops) {
         if (targets.isEmpty() || targets.contains(from)) return null;
-        Map<String, List<String>> adj = new java.util.HashMap<>();
-        for (var r : map.routes()) {
-            adj.computeIfAbsent(r.from(), k -> new ArrayList<>()).add(r.to());
-            adj.computeIfAbsent(r.to(), k -> new ArrayList<>()).add(r.from());
-        }
+        Map<String, List<String>> adj = AllianceAiService.adjacency(map);
         Set<String> passable = new HashSet<>();
         for (var c : map.cities()) {
             if (countryId.equals(c.countryId()) && !c.battleActive()) passable.add(c.id());
