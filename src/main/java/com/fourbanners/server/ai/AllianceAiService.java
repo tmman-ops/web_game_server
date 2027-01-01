@@ -22,6 +22,7 @@ public class AllianceAiService {
     public static final double IMMEDIATE_DEFEND_RATIO = 0.65;
     public static final int SOLO_DEFENSE_MAX_HOPS = 3;
     private static final int MAX_CONCURRENT_DEFENSE_ORDERS = 2;
+    private static final int MAX_CONCURRENT_ATTACK_ORDERS = 2; // 1 normal + 1 retake
     private static final int OPEN_RECRUIT_MIN_MEMBERS = 4;
     private static final double WAR_RANK_BONUS = 45.0;
     private static final double HOSTILE_RANK_BONUS = 25.0;
@@ -29,6 +30,8 @@ public class AllianceAiService {
     private static final double FRIENDLY_RANK_PENALTY = -15.0;
     private static final double WEAK_TARGET_RANK_BONUS = 20.0;
     private static final Duration DEFENSE_CHECK_INTERVAL = Duration.ofSeconds(30);
+    private static final Duration RETAKE_WATCH_TTL = Duration.ofMinutes(15);
+    private record RetakeWatch(String stagingCityId, String targetCityId, Instant expiresAt) {}
     static double requiredFood(CityArmy army, int participatingArmies) {
         return foodPerRound(army) * (participatingArmies >= 40 ? TARGET_FOOD_ROUNDS : 10);
     }
@@ -53,8 +56,10 @@ public class AllianceAiService {
     private final TransactionTemplate tx;
     private final CityDefenseService defenses;
     private final CountryRelationService relations;
-    private final java.util.concurrent.ConcurrentHashMap<Long, Instant> nextDefenseCheck = new java.util.concurrent.ConcurrentHashMap<>();
+    // In-memory 30s throttle (single server instance; move to DB if running multiple instances).
     private volatile Instant nextGlobalDefenseScan = Instant.EPOCH;
+    // Active/recent ASSEMBLE staging watches keyed by allianceId -> (targetCityId -> watch).
+    private final java.util.concurrent.ConcurrentHashMap<Long, java.util.concurrent.ConcurrentHashMap<String, RetakeWatch>> pendingRetakes = new java.util.concurrent.ConcurrentHashMap<>();
     public AllianceAiService(JdbcTemplate jdbc,AllianceService alliances,CityArmyService armies,WorldService world,
                              BalanceService balances,ObjectMapper mapper,Clock clock,PlatformTransactionManager tm,
                              CityDefenseService defenses,CountryRelationService relations) {
@@ -74,52 +79,59 @@ public class AllianceAiService {
         }
         Set<Long> handledOrders = new HashSet<>();
         Instant now = clock.instant();
-        // Fast reactive defense check (throttled to 30s globally so idle ticks never poll publicMovements).
+        // Fast reactive defense & retake check (throttled to 30s globally so idle ticks never poll publicMovements).
         // Runs BEFORE active-order reviews so Priority 5 defense claims idle armies before ATTACK orders.
         if (!now.isBefore(nextGlobalDefenseScan)) {
             nextGlobalDefenseScan = now.plus(DEFENSE_CHECK_INTERVAL);
             var publicMap = world.world();
             var publicMoves = armies.publicMovements();
             Set<String> threatenedCountries = new HashSet<>();
-            Map<String, String> ownerByCity = null;
             for (var c : publicMap.cities()) {
                 if (c.battleActive() && c.countryId() != null) threatenedCountries.add(c.countryId());
             }
             if (!publicMoves.isEmpty()) {
-                ownerByCity = new HashMap<>(publicMap.cities().size() * 2);
+                Map<String, String> ownerByCity = new HashMap<>(publicMap.cities().size() * 2);
                 for (var c : publicMap.cities()) ownerByCity.put(c.id(), c.countryId());
                 for (var m : publicMoves) {
                     String destOwner = ownerByCity.get(m.destinationCityId);
                     if (destOwner != null && !destOwner.equals(m.countryId)) threatenedCountries.add(destOwner);
                 }
             }
+            // Prune expired retake watches and gather alliances that still have pending retake targets.
+            Set<Long> retakeAlliances = new HashSet<>();
+            pendingRetakes.entrySet().removeIf(entry -> {
+                entry.getValue().values().removeIf(w -> !now.isBefore(w.expiresAt()));
+                if (entry.getValue().isEmpty()) return true;
+                retakeAlliances.add(entry.getKey());
+                return false;
+            });
+            LinkedHashSet<Long> candidateAlliances = new LinkedHashSet<>(retakeAlliances);
             if (!threatenedCountries.isEmpty()) {
                 String placeholders = String.join(",", Collections.nCopies(threatenedCountries.size(), "?"));
                 List<Object> args = new ArrayList<>(threatenedCountries);
-                List<Long> aiAlliances = jdbc.queryForList(
+                candidateAlliances.addAll(jdbc.queryForList(
                         "SELECT a.id FROM alliance a JOIN game_user u ON u.id=a.leader_id "
                                 + "WHERE u.is_bot AND a.country_id IN (" + placeholders + ") ORDER BY a.id",
-                        Long.class, args.toArray());
-                Set<Long> liveIds = new HashSet<>(aiAlliances);
-                nextDefenseCheck.keySet().removeIf(k -> !liveIds.contains(k));
-                for (long id : aiAlliances) {
-                    Instant due = nextDefenseCheck.getOrDefault(id, Instant.EPOCH);
-                    if (now.isBefore(due)) continue;
-                    nextDefenseCheck.put(id, now.plus(DEFENSE_CHECK_INTERVAL));
-                    boolean[] issuedDefense = {false};
+                        Long.class, args.toArray()));
+            }
+            if (!candidateAlliances.isEmpty()) {
+                Map<String, List<CityArmy>> visibleCache = new HashMap<>();
+                Map<String, List<String>> adj = adjacency(publicMap);
+                Map<String, Integer> cityCounts = cityCounts(publicMap);
+                Map<String, Integer> rawScores = retakeAlliances.isEmpty() ? Map.of() : relations.rawScoresSnapshot();
+                for (long id : candidateAlliances) {
+                    boolean[] issued = {false};
                     runUnit("defend:" + id, () -> {
                         balances.current();
                         armies.lockCommands();
                         var group = alliances.group(id);
-                        if (reactToThreats(group) != null) {
-                            issuedDefense[0] = true;
+                        if (reactToThreats(group, publicMap, publicMoves, adj, cityCounts, rawScores, visibleCache) != null) {
+                            issued[0] = true;
                             processActiveOrders(group);
                         }
                     });
-                    if (issuedDefense[0]) handledOrders.add(id);
+                    if (issued[0]) handledOrders.add(id);
                 }
-            } else if (!nextDefenseCheck.isEmpty()) {
-                nextDefenseCheck.clear();
             }
         }
         for(long id:jdbc.queryForList("SELECT DISTINCT alliance_id FROM alliance_order WHERE status='ACTIVE' ORDER BY alliance_id",Long.class)) {
@@ -204,6 +216,19 @@ public class AllianceAiService {
             if ((order.kind().equals("ATTACK") && isFriendly) || (!order.kind().equals("ATTACK") && !isFriendly)) {
                 end(order, isFriendly ? "COMPLETED" : "INVALIDATED", "Target ownership changed; existing travel continues.");
                 continue;
+            }
+            if (order.kind().equals("DEFEND") && !now.isBefore(order.expiresAt().minusSeconds(60))
+                    && isCityThreatened(target, group.countryId())) {
+                Instant extended = now.plusSeconds(120);
+                jdbc.update("UPDATE alliance_order SET expires_at=? WHERE id=?", Timestamp.from(extended), order.id());
+                order = new AllianceService.Order(order.id(), order.allianceId(), order.kind(), order.cityId(),
+                        order.arriveAt(), order.priority(), order.status(), order.reason(), extended);
+            } else if (order.kind().equals("ASSEMBLE") && !now.isBefore(order.expiresAt().minusSeconds(60))
+                    && hasThreatenedRetakeWatch(group.id(), order.cityId(), now)) {
+                Instant extended = now.plusSeconds(120);
+                jdbc.update("UPDATE alliance_order SET expires_at=? WHERE id=?", Timestamp.from(extended), order.id());
+                order = new AllianceService.Order(order.id(), order.allianceId(), order.kind(), order.cityId(),
+                        order.arriveAt(), order.priority(), order.status(), order.reason(), extended);
             }
             if (!now.isBefore(order.expiresAt())) {
                 end(order, "EXPIRED", "Arrival window ended; existing travel and combat continue.");
@@ -395,13 +420,115 @@ public class AllianceAiService {
         return support;
     }
 
+    private boolean isCityThreatened(WorldService.CityDto city, String countryId) {
+        if (city == null) return false;
+        if (city.battleActive()) return true;
+        return armies.publicMovements().stream()
+                .anyMatch(m -> city.id().equals(m.destinationCityId) && !countryId.equals(m.countryId));
+    }
+
+    private boolean hasThreatenedRetakeWatch(long allianceId, String stagingCityId, Instant now) {
+        var watches = pendingRetakes.get(allianceId);
+        if (watches == null || watches.isEmpty()) return false;
+        for (var w : watches.values()) {
+            if (stagingCityId.equals(w.stagingCityId()) && now.isBefore(w.expiresAt())) {
+                var target = world.city(w.targetCityId());
+                if (target != null && target.battleActive()) return true;
+            }
+        }
+        return false;
+    }
+
+    /** Records an ASSEMBLE staging watch so the alliance can immediately retake if the target city falls. */
+    public void recordRetakeWatch(long allianceId, String stagingCityId, String targetCityId) {
+        pendingRetakes.computeIfAbsent(allianceId, k -> new java.util.concurrent.ConcurrentHashMap<>())
+                .put(targetCityId, new RetakeWatch(stagingCityId, targetCityId, clock.instant().plus(RETAKE_WATCH_TTL)));
+    }
+
+    private String tryIssueRetake(AllianceService.Group g, List<AllianceService.Order> active,
+                                  WorldService.WorldDto map, List<CityArmy> movements,
+                                  Map<String, List<String>> adj, Map<String, Integer> cityCounts,
+                                  Map<String, Integer> rawScores, Map<String, List<CityArmy>> visibleCache,
+                                  Map<String, WorldService.CityDto> cityById) {
+        var watches = pendingRetakes.get(g.id());
+        if (watches == null || watches.isEmpty()) return null;
+        long activeAttacks = active.stream().filter(o -> o.kind().equals("ATTACK")).count();
+        if (activeAttacks >= MAX_CONCURRENT_ATTACK_ORDERS) return null;
+        Set<String> activeAttackCities = new HashSet<>();
+        for (var o : active) {
+            if (o.kind().equals("ATTACK")) activeAttackCities.add(o.cityId());
+        }
+        Instant now = clock.instant();
+        var balance = balances.current();
+        var combat = balance.combat().settings();
+        var travelSeconds = balance.rules().travelSecondsPerRoute();
+        Set<String> humans = null;
+        List<CityArmy> ownArmies = null;
+        for (var it = watches.entrySet().iterator(); it.hasNext(); ) {
+            var w = it.next().getValue();
+            if (!now.isBefore(w.expiresAt())) {
+                it.remove();
+                continue;
+            }
+            var target = cityById.get(w.targetCityId());
+            if (target == null || g.countryId().equals(target.countryId()) || target.battleActive()) continue;
+            if (activeAttackCities.contains(target.id())) {
+                it.remove();
+                continue;
+            }
+            if (ownArmies == null) {
+                ownArmies = allBotArmies(g.id()).stream().filter(a -> a.arrivesAt == null).toList();
+            }
+            Set<String> ownIds = new HashSet<>();
+            for (CityArmy a : ownArmies) ownIds.add(a.id);
+            List<CityArmy> defenders = visibleCache.computeIfAbsent(target.id(), armies::visibleAt);
+            List<CityArmy> staged = ownArmies.stream()
+                    .filter(a -> w.stagingCityId().equals(a.cityId))
+                    .toList();
+            int participants = staged.size() + defenders.size();
+            double available = 0;
+            int maxLeg = 0;
+            for (CityArmy a : staged) {
+                long count = a.slots.stream().mapToLong(CityArmy.Slot::count).sum();
+                if (count >= MIN_SOLDIERS && a.food >= requiredFood(a, participants)) {
+                    available += effective(a, defenders, combat);
+                    maxLeg = Math.max(maxLeg, travelSeconds.get(a.type) + 10);
+                }
+            }
+            if (humans == null) humans = humanUserIds(g.countryId());
+            available += friendlySupportStrength(g.countryId(), target.id(), defenders, movements, adj, cityById,
+                    humans, ownIds, visibleCache, combat);
+            double defStrength = defendingStrength(defenders, defenses.status(target.id()), combat);
+            double bar = attackBar(g.countryId(), target.countryId(), cityCounts, rawScores);
+            if (available >= defStrength * bar && maxLeg > 0) {
+                alliances.issue(g.leaderId(), g.id(), new AllianceService.Request(
+                        "ATTACK", target.id(), now.plusSeconds(Math.max(120, maxLeg + 60)), 4));
+                it.remove();
+                return "Issued Priority 4 retake ATTACK on " + target.id() + " from " + w.stagingCityId() + ".";
+            }
+        }
+        return null;
+    }
+
     /**
-     * Fast reactive defense check (runs independently of 30-min offensive planning clock).
+     * Fast reactive defense & retake check (runs independently of 30-min offensive planning clock).
      * Never cancels an active ATTACK order; opens up to MAX_CONCURRENT_DEFENSE_ORDERS Priority 5
-     * DEFEND (immediate) or ASSEMBLE (regroup at safest adjacent friendly city to retake) orders.
+     * DEFEND (immediate) or ASSEMBLE (regroup at safest adjacent friendly city to retake) orders,
+     * and launches up to 1 Priority 4 retake ATTACK when a watched city falls.
      */
-    private String reactToThreats(AllianceService.Group g) {
+    private String reactToThreats(AllianceService.Group g, WorldService.WorldDto map, List<CityArmy> movements,
+                                  Map<String, List<String>> adj, Map<String, Integer> cityCounts,
+                                  Map<String, Integer> rawScores, Map<String, List<CityArmy>> visibleCache) {
         var active = alliances.orders(g.id()).stream().filter(o -> o.status().equals("ACTIVE")).toList();
+        Map<String, WorldService.CityDto> cityById = new HashMap<>(map.cities().size() * 2);
+        Set<String> friendlyCities = new HashSet<>();
+        for (var c : map.cities()) {
+            cityById.put(c.id(), c);
+            if (g.countryId().equals(c.countryId()) && !c.battleActive()) friendlyCities.add(c.id());
+        }
+        String retake = tryIssueRetake(g, active, map, movements, adj, cityCounts, rawScores, visibleCache, cityById);
+        if (retake != null) return retake;
+
         long activeDefenses = active.stream().filter(o -> o.kind().equals("DEFEND") || o.kind().equals("ASSEMBLE")).count();
         if (activeDefenses >= MAX_CONCURRENT_DEFENSE_ORDERS) return null;
         Set<String> coveredCities = new HashSet<>();
@@ -410,8 +537,6 @@ public class AllianceAiService {
             if (o.kind().equals("DEFEND") || o.kind().equals("ASSEMBLE")) coveredCities.add(o.cityId());
             if (o.kind().equals("ASSEMBLE")) coveredAssembleCities.add(o.cityId());
         }
-        var map = world.world();
-        var movements = armies.publicMovements();
         Map<String, List<CityArmy>> incomingByCity = new HashMap<>();
         for (var m : movements) {
             if (m.destinationCityId != null && !g.countryId().equals(m.countryId)) {
@@ -439,17 +564,11 @@ public class AllianceAiService {
         var combat = balance.combat().settings();
         var travelSeconds = balance.rules().travelSecondsPerRoute();
         Instant now = clock.instant();
-        Set<String> friendlyCities = new HashSet<>();
-        Map<String, WorldService.CityDto> cityById = new HashMap<>(map.cities().size() * 2);
-        for (var c : map.cities()) {
-            cityById.put(c.id(), c);
-            if (g.countryId().equals(c.countryId()) && !c.battleActive()) friendlyCities.add(c.id());
-        }
-        Map<String, List<String>> adj = adjacency(map);
         for (var city : threatened) {
             Map<String, String> nextHop = reversePaths(adj, friendlyCities, city.id());
             List<CityArmy> attackers = new ArrayList<>();
-            armies.visibleAt(city.id()).stream().filter(a -> !g.countryId().equals(a.countryId)).forEach(attackers::add);
+            visibleCache.computeIfAbsent(city.id(), armies::visibleAt).stream()
+                    .filter(a -> !g.countryId().equals(a.countryId)).forEach(attackers::add);
             attackers.addAll(incomingByCity.getOrDefault(city.id(), List.of()));
             Instant earliestEnemy = incomingByCity.getOrDefault(city.id(), List.of()).stream()
                     .map(a -> a.arrivesAt).filter(Objects::nonNull).min(Instant::compareTo).orElse(null);
@@ -500,6 +619,7 @@ public class AllianceAiService {
                 if (anyStage) {
                     alliances.issue(g.leaderId(), g.id(), new AllianceService.Request(
                             "ASSEMBLE", staging, now.plusSeconds(Math.max(120, stageSeconds + 60)), 5));
+                    recordRetakeWatch(g.id(), staging, city.id());
                     return "Issued concurrent ASSEMBLE order at " + staging + " to regroup and retake " + city.id() + ".";
                 }
             }

@@ -280,6 +280,8 @@ public class AiPilotService {
                 + jdbc.queryForObject("SELECT count(*) FROM alliance_assignment WHERE order_id=? AND status IN ('PLANNED','MOVING','ARRIVED')", Integer.class, s.objective().id());
         Map<String, Integer> cityCounts = AllianceAiService.cityCounts(s.publicWorld());
         Map<String, Integer> rawScores = null;
+        Map<String, List<String>> worldAdj = null;
+        Set<String> passableFriendly = null;
         Map<String, Long> supplyBudgets = new java.util.HashMap<>();
         Map<String, Long> disbandFoodPending = new java.util.HashMap<>();
         Map<String, Long> soldierBudgets = new java.util.HashMap<>();
@@ -336,8 +338,16 @@ public class AiPilotService {
                 }
                 continue;
             }
-            if (rawScores == null) rawScores = relations.rawScoresSnapshot();
-            var independent=independentAction(s,army,personality,cityCounts,rawScores);
+            if (rawScores == null) {
+                rawScores = relations.rawScoresSnapshot();
+                worldAdj = AllianceAiService.adjacency(s.publicWorld());
+                passableFriendly = new HashSet<>();
+                String myCountry = state.player().countryId();
+                for (var c : s.publicWorld().cities()) {
+                    if (myCountry.equals(c.countryId()) && !c.battleActive()) passableFriendly.add(c.id());
+                }
+            }
+            var independent=independentAction(s,army,personality,cityCounts,rawScores,worldAdj,passableFriendly);
             if(independent!=null) { actions.add(independent); deploying++; continue; }
             // Alliance members keep unused reserves nearby rather than randomly roaming.
             if(s.allianceId()!=null) continue;
@@ -626,12 +636,13 @@ public class AiPilotService {
     }
 
     private Action independentAction(Snapshot s, CityArmy army, AiPersonality personality,
-                                     Map<String, Integer> cityCounts, Map<String, Integer> rawScores) {
+                                     Map<String, Integer> cityCounts, Map<String, Integer> rawScores,
+                                     Map<String, List<String>> adj, Set<String> passable) {
         long count=army.slots.stream().mapToLong(CityArmy.Slot::count).sum();
         double food=AllianceAiService.requiredFood(army, 1);
         if(count<AllianceAiService.MIN_SOLDIERS || army.food<food) return null;
-        var neighbours=s.publicWorld().cities().stream().filter(c->s.publicWorld().routes().stream().anyMatch(r->
-                r.from().equals(army.cityId)&&r.to().equals(c.id()) || r.to().equals(army.cityId)&&r.from().equals(c.id()))).toList();
+        Set<String> neighborIds = new HashSet<>(adj.getOrDefault(army.cityId, List.of()));
+        var neighbours=s.publicWorld().cities().stream().filter(c->neighborIds.contains(c.id())).toList();
         String country=s.privateState().player().countryId();
         var defence=neighbours.stream().filter(c->country.equals(c.countryId())&&threatened(s,c))
                 .max(java.util.Comparator.comparingDouble(WorldService.CityDto::multiplier));
@@ -642,7 +653,7 @@ public class AiPilotService {
                 .sorted(java.util.Comparator.comparingDouble(WorldService.CityDto::multiplier).reversed())
                 .map(WorldService.CityDto::id).collect(java.util.stream.Collectors.toSet());
         if (!multiHopTargets.isEmpty()) {
-            String nextHop = nextHopWithin(s.publicWorld(), army.cityId, country, multiHopTargets, AllianceAiService.SOLO_DEFENSE_MAX_HOPS);
+            String nextHop = nextHopWithin(adj, passable, army.cityId, multiHopTargets, AllianceAiService.SOLO_DEFENSE_MAX_HOPS);
             if (nextHop != null) {
                 return new Action("MARCH", "Reinforce a threatened friendly city within " + AllianceAiService.SOLO_DEFENSE_MAX_HOPS + " hops.", Map.of("armyId", army.id, "targetCity", nextHop));
             }
@@ -670,13 +681,9 @@ public class AiPilotService {
         return null;
     }
 
-    private static String nextHopWithin(WorldService.WorldDto map, String from, String countryId, Set<String> targets, int maxHops) {
+    private static String nextHopWithin(Map<String, List<String>> adj, Set<String> passable,
+                                        String from, Set<String> targets, int maxHops) {
         if (targets.isEmpty() || targets.contains(from)) return null;
-        Map<String, List<String>> adj = AllianceAiService.adjacency(map);
-        Set<String> passable = new HashSet<>();
-        for (var c : map.cities()) {
-            if (countryId.equals(c.countryId()) && !c.battleActive()) passable.add(c.id());
-        }
         Map<String, String> firstHop = new java.util.HashMap<>();
         Map<String, Integer> dist = new java.util.HashMap<>();
         java.util.ArrayDeque<String> q = new java.util.ArrayDeque<>();

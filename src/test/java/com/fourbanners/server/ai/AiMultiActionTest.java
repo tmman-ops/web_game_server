@@ -586,4 +586,49 @@ class AiMultiActionTest extends IntegrationTestBase {
         pilot.runDue(true);
         assertThat(armies.projectedOwn(bot)).isEmpty();
     }
+
+    @Test
+    void soloBotAttacksWeakEnemyCountryCity() throws Exception {
+        pilot.initializePopulation(1);
+        long bot = jdbc.queryForObject("SELECT user_id FROM ai_bot WHERE ordinal=1", Long.class);
+        jdbc.update("UPDATE ai_bot SET personality='VANGUARD' WHERE user_id=?", bot);
+        var state = states.load(bot);
+        var land = state.lands.getFirst();
+        String myCountry = jdbc.queryForObject("SELECT country_id FROM player_state WHERE user_id=?", String.class, bot);
+        String enemyCountry = world.world().countries().stream().map(com.fourbanners.server.world.WorldService.CountryDto::id)
+                .filter(id -> !id.equals(myCountry)).findFirst().orElseThrow();
+        String homeCityId = land.cityId;
+        String enemyCity = world.world().routes().stream()
+                .map(r -> r.from().equals(homeCityId) ? r.to() : r.to().equals(homeCityId) ? r.from() : null)
+                .filter(id -> id != null).findFirst().orElseThrow();
+        String oldOwner = world.city(enemyCity).countryId();
+        try {
+            jdbc.update("UPDATE city SET country_id=? WHERE id=?", enemyCountry, enemyCity);
+            jdbc.update("DELETE FROM city_garrison WHERE city_id=?", enemyCity);
+            String a = myCountry.compareTo(enemyCountry) < 0 ? myCountry : enemyCountry;
+            String b = myCountry.compareTo(enemyCountry) < 0 ? enemyCountry : myCountry;
+            jdbc.update("INSERT INTO country_relation(country_a,country_b,score) VALUES (?,?,?) "
+                    + "ON CONFLICT(country_a,country_b) DO UPDATE SET score=EXCLUDED.score", a, b, -80);
+            // Place one bot army at home (1000 soldiers, plenty of food) and no enemy garrison in adjacent enemyCity.
+            economy.recruit(bot, land.cityId);
+            state = states.load(bot);
+            land = state.lands.getFirst();
+            land.food = 1000;
+            state.leaders.getFirst().leadership = 50;
+            land.soldiers.clear();
+            land.soldiers.add(new com.fourbanners.server.economy.PlayerState.SoldierStack("INFANTRY", 2, 1000));
+            states.save(bot, state);
+            armies.form(bot, new com.fourbanners.server.world.CityArmyService.Formation(
+                    land.id, state.leaders.getFirst().id, "INFANTRY",
+                    com.fourbanners.server.world.CityArmy.distribute(2, 1000), 200L, 10, 10));
+            var plan = preview(bot);
+            assertThat(plan.path("actions")).anySatisfy(act -> {
+                assertThat(act.path("kind").asText()).isEqualTo("ATTACK");
+                assertThat(act.path("arguments").path("targetCity").asText()).isEqualTo(enemyCity);
+            });
+        } finally {
+            jdbc.update("UPDATE city SET country_id=? WHERE id=?", oldOwner, enemyCity);
+            jdbc.update("DELETE FROM country_relation");
+        }
+    }
 }

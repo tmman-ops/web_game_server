@@ -585,4 +585,119 @@ class AllianceTest {
         assertThat(detail.assignments()).anySatisfy(a -> assertThat(a.userId()).isEqualTo(member));
         assertThat(detail.assignments()).noneSatisfy(a -> assertThat(a.armyId()).isEqualTo(humanArmy.id));
     }
+
+    @Test void assembleBranchTriggeredWhenDirectDefendOverwhelmed() throws Exception {
+        long leader = bot();
+        alliances.transfer(user, group, leader);
+        // Small defending army (600) vs overwhelming incoming enemy army (5000).
+        army(leader, "INFANTRY", 600);
+        String enemyCountry = world.world().countries().stream().map(WorldService.CountryDto::id)
+                .filter(id -> !id.equals(country)).findFirst().orElseThrow();
+        long enemyOwner = auth.registerBot(uniqueName("ovwbot")).userId();
+        bots.add(enemyOwner);
+        jdbc.update("UPDATE player_state SET country_id=? WHERE user_id=?", enemyCountry, enemyOwner);
+        String threatenedCity = world.world().routes().stream()
+                .map(r -> r.from().equals(home) ? r.to() : r.to().equals(home) ? r.from() : null)
+                .filter(id -> id != null && !id.equals(target) && country.equals(world.city(id).countryId()))
+                .findFirst().orElseThrow();
+        jdbc.update("UPDATE city SET multiplier=1.0 WHERE id=?", threatenedCity);
+        var huge = BattleEngineTest.army("ovw-1", enemyCountry, 10, 3, 1000, 1000, 1000, 1000, 1000);
+        huge.cityId = target;
+        huge.destinationCityId = threatenedCity;
+        huge.arrivesAt = clock.instant().plusSeconds(60);
+        huge.ownerId = "" + enemyOwner;
+        jdbc.update("INSERT INTO army(id,user_id,leader_id,city_id,state) VALUES (?::uuid,?,'ovw-ldr',?,?::jsonb)",
+                UUID.randomUUID().toString(), enemyOwner, target, mapper.writeValueAsString(huge));
+        clock.advance(Duration.ofSeconds(31));
+        ai.tick();
+        var active = alliances.orders(group).stream().filter(o -> o.status().equals("ACTIVE")).toList();
+        assertThat(active).anySatisfy(o -> {
+            assertThat(o.kind()).isEqualTo("ASSEMBLE");
+            assertThat(o.priority()).isEqualTo(5);
+        });
+    }
+
+    @Test void retakeAttackIssuedAfterAssembledCityFallsEvenDuringAnotherAttack() throws Exception {
+        long leader = bot();
+        alliances.transfer(user, group, leader);
+        // Existing active ATTACK order on another city.
+        alliances.issue(leader, group, new AllianceService.Request("ATTACK", target, clock.instant().plusSeconds(3600), 3));
+        // Find a city adjacent to home that has just fallen to an enemy country.
+        String fallenCity = world.world().routes().stream()
+                .map(r -> r.from().equals(home) ? r.to() : r.to().equals(home) ? r.from() : null)
+                .filter(id -> id != null && !id.equals(target))
+                .findFirst().orElseThrow();
+        String enemyCountry = world.world().countries().stream().map(WorldService.CountryDto::id)
+                .filter(id -> !id.equals(country)).findFirst().orElseThrow();
+        long enemyOwner = auth.registerBot(uniqueName("retbot")).userId();
+        bots.add(enemyOwner);
+        jdbc.update("UPDATE player_state SET country_id=? WHERE user_id=?", enemyCountry, enemyOwner);
+        jdbc.update("UPDATE city SET country_id=? WHERE id=?", enemyCountry, fallenCity);
+        jdbc.update("DELETE FROM city_garrison WHERE city_id=?", fallenCity);
+        var weakDef = BattleEngineTest.army("ret-def-1", enemyCountry, 10, 2, 100, 100, 100, 100, 100);
+        weakDef.cityId = fallenCity;
+        weakDef.ownerId = "" + enemyOwner;
+        jdbc.update("INSERT INTO army(id,user_id,leader_id,city_id,state) VALUES (?::uuid,?,'ret-ldr',?,?::jsonb)",
+                UUID.randomUUID().toString(), enemyOwner, fallenCity, mapper.writeValueAsString(weakDef));
+        // Staged force at home + recorded ASSEMBLE retake watch.
+        army(leader, "INFANTRY", 1000);
+        ai.recordRetakeWatch(group, home, fallenCity);
+        clock.advance(Duration.ofSeconds(31));
+        ai.tick();
+        var active = alliances.orders(group).stream().filter(o -> o.status().equals("ACTIVE")).toList();
+        assertThat(active).anySatisfy(o -> {
+            assertThat(o.kind()).isEqualTo("ATTACK");
+            assertThat(o.cityId()).isEqualTo(target);
+        });
+        assertThat(active).anySatisfy(o -> {
+            assertThat(o.kind()).isEqualTo("ATTACK");
+            assertThat(o.cityId()).isEqualTo(fallenCity);
+            assertThat(o.priority()).isEqualTo(4);
+        });
+    }
+
+    @Test void longSiegeExtendsActiveDefendOrderInsteadOfExpiring() throws Exception {
+        long leader = bot();
+        alliances.transfer(user, group, leader);
+        java.time.Instant initialExpiry = clock.instant().plusSeconds(30);
+        alliances.issue(leader, group, new AllianceService.Request("DEFEND", home, clock.instant().plusSeconds(15), 5, initialExpiry));
+        long orderId = alliances.latest(group).id();
+        jdbc.update("INSERT INTO battle(city_id,status,checkpoint,next_action_at) VALUES (?,'RUNNING','{}'::jsonb,?)",
+                home, java.sql.Timestamp.from(clock.instant().plusSeconds(3600)));
+        try {
+            clock.advance(Duration.ofSeconds(5));
+            ai.tick();
+            var active = alliances.orders(group).stream().filter(o -> o.id() == orderId).findFirst().orElseThrow();
+            assertThat(active.status()).isEqualTo("ACTIVE");
+            assertThat(active.expiresAt()).isAfter(initialExpiry);
+        } finally {
+            jdbc.update("DELETE FROM battle WHERE city_id=?", home);
+        }
+    }
+
+    @Test void defenseOrderCapAndDeduplication() throws Exception {
+        long leader = bot();
+        alliances.transfer(user, group, leader);
+        army(leader, "INFANTRY", 1000);
+        // Find 3 distinct friendly cities to threaten at once.
+        List<String> friendlyCities = world.world().cities().stream()
+                .filter(c -> country.equals(c.countryId()) && !c.id().equals(target))
+                .map(WorldService.CityDto::id).limit(3).toList();
+        assertThat(friendlyCities).hasSize(3);
+        // Already at cap (2 active DEFEND orders).
+        alliances.issue(leader, group, new AllianceService.Request("DEFEND", friendlyCities.get(0), clock.instant().plusSeconds(3600), 5));
+        alliances.issue(leader, group, new AllianceService.Request("DEFEND", friendlyCities.get(1), clock.instant().plusSeconds(3600), 5));
+        jdbc.update("INSERT INTO battle(city_id,status,checkpoint,next_action_at) VALUES (?,'RUNNING','{}'::jsonb,?)",
+                friendlyCities.get(2), java.sql.Timestamp.from(clock.instant().plusSeconds(3600)));
+        try {
+            clock.advance(Duration.ofSeconds(31));
+            ai.tick();
+            long defenseCount = alliances.orders(group).stream()
+                    .filter(o -> o.status().equals("ACTIVE") && (o.kind().equals("DEFEND") || o.kind().equals("ASSEMBLE")))
+                    .count();
+            assertThat(defenseCount).isEqualTo(2);
+        } finally {
+            jdbc.update("DELETE FROM battle WHERE city_id=?", friendlyCities.get(2));
+        }
+    }
 }
